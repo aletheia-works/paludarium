@@ -8929,7 +8929,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     `UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO`、`IP_TOS`、`IP_TTL`、`IP_MINTTL`、`IP_RECVTTL`、
     `IP_RECVTOS`、`IP_PKTINFO`、
     `IP_RECVORIGDSTADDR`、`IP_RECVOPTS`（ここのパケットはオプションを持たないので、
-    メッセージを加えません）、`IP_RECVERR`、`IP_RECVERR_RFC4884`、`IPV6_UNICAST_HOPS`、
+    メッセージを加えません。`IP_RETOPTS` と `IP_CHECKSUM` も同じです）、`IP_RECVERR`、
+    `IP_RECVERR_RFC4884`、`IPV6_UNICAST_HOPS`、
     `IPV6_MINHOPCOUNT`、`IPV6_TCLASS`、`IPV6_RECVHOPLIMIT`、`IPV6_RECVTCLASS`、
     `IPV6_RECVPKTINFO`、`IPV6_RECVORIGDSTADDR`、`IPV6_RECVERR`、`IPV6_RECVERR_RFC4884`、
     `IPV6_V6ONLY`、下の経路 MTU のオプション。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
@@ -9240,6 +9241,12 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   残り、UDP では Linux master と同じく元に戻ります。
   ソケットが持つデバイスと違うスコープ ID と、ソケットにデバイスがなくスコープ ID も
   ないときは `EINVAL` です（`__ip6_datagram_connect`、`tcp_v6_connect`）。
+- **どのポートを取るか**：ソケットのために選ぶポートは 32768 から 60999 のどれかです。
+  `IP_LOCAL_PORT_RANGE` があれば、その両端のあいだから選びます。この範囲にない端と 0 の端は
+  ないものとして扱い、最初が最後より大きければ `EINVAL` です。`IP_BIND_ADDRESS_NO_PORT` が
+  あれば、ポート 0 への `bind` はアドレスだけを取り、やり直すこともできます。ポートは、それが
+  要る `connect`、`listen`、送信が取ります。`IP_PROTOCOL` はポートを返します。Linux は、raw
+  ソケットのプロトコルと同じ場所にポートを置くからです。
 - **`listen`** は `backlog` + 1 本までの接続を待たせます（多くて 4096、
   `net.core.somaxconn`）。`bind` していないソケットは、すべてのアドレスで一時的な
   ポートを取ります。待ち受けているソケットは、接続が待っている間は読めます
@@ -9252,7 +9259,10 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   するのと同じく、始めてから 1、2、3、4、5、7、11、19、35、67 秒後に試し直します。
   試し直しは、そのときそこで待ち受けているものに届き、列がまだいっぱいならまた
   捨てられ、待ち受けがなければ拒まれ（`ECONNREFUSED`）、131 秒でクライアントは
-  `ETIMEDOUT` であきらめます。ブロッキングの `connect` が待つのは `SO_SNDTIMEO`
+  `ETIMEDOUT` であきらめます。これは `TCP_SYNCNT`
+  （1 から 127、既定は 6）で変えられます。上の時刻のうち、1 から 6 ならそれぞれ
+  3、7、15、31、63、127 秒が過ぎた最初の時点で、6 より大きければ 1 つごとに 120 秒遅く
+  あきらめます。ブロッキングの `connect` が待つのは `SO_SNDTIMEO`
   までで、そのあとは `EINPROGRESS`、すでに進んでいたなら `EALREADY` です。
 - **`accept`** と **`accept4`**（`SOCK_NONBLOCK`、`SOCK_CLOEXEC`）は、最初に
   待っている接続と相手のアドレスを返します。待ち受けているソケットがノンブロッキング

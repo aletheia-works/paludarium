@@ -5521,6 +5521,8 @@ fn sys_ioctl(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         // SIOCATMARK: whether a socket's next read is at its out-of-band mark.
         if a[1] == 0x8905 {
             let at_mark = match crate::inet::of(&file) {
+                // `udp_ioctl` does not know it.
+                Some(socket) if socket.is_datagram() => return Err(Errno::ENOTTY),
                 Some(socket) => socket.at_mark(),
                 None => file
                     .as_any()

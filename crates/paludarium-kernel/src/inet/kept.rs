@@ -16,8 +16,11 @@ const SO_CNX_ADVICE: u64 = 53;
 const SO_PREFER_BUSY_POLL: u64 = 69;
 const SO_BUSY_POLL_BUDGET: u64 = 70;
 const SO_TXREHASH: u64 = 74;
-/// `IPPROTO_IP`.
+/// `IPPROTO_IP`. No packet here brings IP options (`IP_RETOPTS`), nor a
+/// checksum of its whole (`CHECKSUM_COMPLETE`, `IP_CHECKSUM`).
+const IP_RETOPTS: u64 = 7;
 const IP_PASSSEC: u64 = 18;
+const IP_CHECKSUM: u64 = 23;
 /// `IPPROTO_TCP`.
 const TCP_THIN_LINEAR_TIMEOUTS: u64 = 16;
 const TCP_THIN_DUPACK: u64 = 17;
@@ -34,6 +37,8 @@ pub(super) struct Kept {
     prefer_busy_poll: bool,
     tx_rehash: bool,
     pass_security: bool,
+    return_options: bool,
+    checksum: bool,
     thin_timeouts: bool,
     busy_poll: i32,
     /// `SO_BUSY_POLL_BUDGET`, which no `getsockopt` reads: a thread without
@@ -54,6 +59,8 @@ impl Default for Kept {
             prefer_busy_poll: false,
             tx_rehash: true,
             pass_security: false,
+            return_options: false,
+            checksum: false,
             thin_timeouts: false,
             busy_poll: 0,
             budget: 0,
@@ -68,7 +75,7 @@ impl Default for Kept {
 /// (`tcp` false) a UDP one.
 pub(super) fn is_kept(level: u64, name: u64, tcp: bool) -> bool {
     match level {
-        0 => name == IP_PASSSEC,
+        0 => matches!(name, IP_RETOPTS | IP_PASSSEC | IP_CHECKSUM),
         1 => matches!(
             name,
             SO_DEBUG
@@ -124,6 +131,8 @@ impl Kept {
         let on = value != 0;
         match (level, name) {
             (0, IP_PASSSEC) => self.pass_security = on,
+            (0, IP_RETOPTS) => self.return_options = on,
+            (0, IP_CHECKSUM) => self.checksum = on,
             (1, SO_DEBUG) if on && !admin => return Err(Errno::EACCES),
             (1, SO_DEBUG) => self.debug = on,
             // Neither is kept.
@@ -165,6 +174,8 @@ impl Kept {
     pub(super) fn get(&self, (level, name): (u64, u64), tcp: bool) -> Result<i32, Errno> {
         Ok(match (level, name) {
             (0, IP_PASSSEC) => self.pass_security.into(),
+            (0, IP_RETOPTS) => self.return_options.into(),
+            (0, IP_CHECKSUM) => self.checksum.into(),
             (1, SO_DEBUG) => self.debug.into(),
             (1, SO_BSDCOMPAT) | (6, TCP_THIN_DUPACK) => 0,
             (1, SO_WIFI_STATUS) => self.wifi_status.into(),

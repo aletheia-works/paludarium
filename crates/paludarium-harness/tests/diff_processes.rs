@@ -2637,6 +2637,8 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_links => ("veth-links", "veth", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        veth_made_up => ("veth-made-up", "veth-made-up", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_multicast => ("veth-multicast", "veth-multicast", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_neigh => ("veth-neigh", "veth-neigh", root),

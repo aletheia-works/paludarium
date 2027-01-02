@@ -787,14 +787,12 @@ fn a_root_on_the_cover_of_the_root_of_all_is_told_by_its_start() {
         assert_eq!(files.chrooted(), i > 0, "{i}");
         let names = ["/name", "/tmp/t/dir/name"];
         assert_eq!(names.map(|name| size(&mut e, CWD, name)), sizes, "{i}");
-        // A new mount namespace has it by its path.
+        // A new mount namespace has it on the copy of its mount.
         assert_eq!(e.call(272, [0x2_0000, 0, 0, 0, 0]), 0);
-        assert!(!e.k.files.root_place().keeps_start(), "{i}");
-        assert_eq!(
-            names.map(|name| size(&mut e, CWD, name)),
-            [ENOENT, 3],
-            "{i}"
-        );
+        let now = e.k.files.root_place();
+        assert_eq!(now.keeps_start(), i > 0, "{i}");
+        assert_eq!(now == places[i], i == 0, "{i}");
+        assert_eq!(names.map(|name| size(&mut e, CWD, name)), sizes, "{i}");
     }
 }
 
@@ -835,6 +833,120 @@ fn a_root_by_its_path_alone_is_what_that_leads_to() {
             assert_eq!(files.view().on_mount_at(true, now), on, "{what}");
             let kept = (entered.is_ok() || inside).then_some(on).flatten();
             assert_eq!(files.root_keeps(), kept, "{what}");
+        }
+    }
+}
+
+/// A process whose root is `/tmp/t/dir/only`, found from the tmpfs at `/tmp/t`
+/// and covered since, and whose working directory is `/`; and that tmpfs.
+fn below_a_cover() -> (Env, paludarium_vfs::HeldMount) {
+    use paludarium_vfs::Route;
+    let mut e = uncovered_with_links();
+    assert_eq!(on(&mut e, 80, "/"), 0);
+    let tmpfs = Route::from_root("/tmp/t");
+    let held = e.k.files.fs().held_there(&tmpfs).unwrap();
+    let only = Route::on(held.clone(), tmpfs.into_shown()).join(b"dir/only");
+    assert_eq!(enter(&mut e, &only), Ok(0));
+    let there = e.k.files.namespaced();
+    there
+        .bind(b"/tmp/t/other", b"/tmp/t/dir/only", false)
+        .unwrap();
+    assert_eq!(size(&mut e, CWD, "/name"), 4);
+    (e, held)
+}
+/// The root of `e` is at `path` on `held`, and is still the one below the cover.
+fn is_below(e: &mut Env, held: &paludarium_vfs::HeldMount, path: &str) {
+    let place = paludarium_vfs::Route::on(held.clone(), path.as_bytes().to_vec());
+    assert_eq!(e.k.files.root_place(), place, "{path}");
+    assert_eq!(e.k.files.root_keeps(), Some(held.unique()), "{path}");
+    let on = e.k.files.view().on_mount_at(true, path.as_bytes());
+    assert_eq!(on, Some(held.unique()), "{path}");
+    assert_eq!(size(e, CWD, "/name"), 4, "{path}");
+}
+
+/// A root that was found from a start stays that directory on its mount when a
+/// rename moves it, with a mount on it too.
+#[test]
+fn a_root_from_a_start_goes_along_with_a_rename() {
+    const RENAME: u64 = 82;
+    let (mut e, held) = below_a_cover();
+    let (from, to) = (e.put(0, "tmp/t/dir"), e.put(1, "tmp/t/went"));
+    assert_eq!(e.call(RENAME, [from, to, 0, 0, 0]), 0);
+    is_below(&mut e, &held, "/tmp/t/went/only");
+}
+
+/// Nor does a move of its mount, or one of the mount that is on, take it off
+/// that; and one whose mount is detached is still on it.
+#[test]
+fn a_root_from_a_start_stays_on_a_mount_that_moves_or_is_detached() {
+    const MOUNT: u64 = 165;
+    const MS_MOVE: u64 = 8192;
+    const UMOUNT: u64 = 166;
+    const MNT_DETACH: u64 = 2;
+    let (mut e, held) = below_a_cover();
+    assert_eq!(on(&mut e, 83, "tmp/u"), 0);
+    let (from, to) = (e.put(0, "tmp/t"), e.put(1, "tmp/u"));
+    assert_eq!(e.call(MOUNT, [from, to, 0, MS_MOVE, 0]), 0);
+    is_below(&mut e, &held, "/tmp/u/dir/only");
+
+    let at = e.put(0, "tmp/u");
+    assert_eq!(e.call(UMOUNT, [at, MNT_DETACH, 0, 0, 0]), 0);
+    let path = String::from_utf8(e.k.files.root()).unwrap();
+    is_below(&mut e, &held, &path);
+}
+
+/// A new mount namespace has it on the copy of its mount, below the copy of what
+/// covers it.
+#[test]
+fn a_root_from_a_start_is_on_the_copy_of_its_mount() {
+    const UNSHARE: u64 = 272;
+    let (mut e, held) = below_a_cover();
+    assert_eq!(e.call(UNSHARE, [0x2_0000, 0, 0, 0, 0]), 0);
+    assert_eq!(e.k.files.root(), b"/tmp/t/dir/only");
+    let place = e.k.files.root_place();
+    let copy = e.k.files.view().on_mount_at(true, place.shown()).unwrap();
+    assert_ne!(copy, held.unique());
+    assert!(place.keeps_start());
+    assert_eq!(e.k.files.root_keeps(), Some(copy));
+    assert_eq!(size(&mut e, CWD, "/name"), 4);
+}
+
+/// `pivot_root` by another process leaves it on its mount, and puts one that is
+/// the old root, by a start too, on the new one.
+#[test]
+fn a_pivot_leaves_a_root_from_a_start_on_its_mount() {
+    use paludarium_vfs::Route;
+    const PIVOT_ROOT: u64 = 155;
+    for old_root in [false, true] {
+        let mut e = uncovered_with_links();
+        assert_eq!(on(&mut e, 80, "/"), 0);
+        assert_eq!(on(&mut e, 83, "/tmp/n"), 0);
+        mount(&mut e, "", "/tmp/n");
+        assert_eq!(on(&mut e, 83, "/tmp/n/old"), 0);
+        make(&mut e, "/tmp/n/name", "the new root");
+        assert!(e.call(57, [0; 5]) > 0);
+        let (mut k, t) = e.k.take_child().unwrap();
+        let m = k.take_spawn_memory().unwrap();
+        let mut child = Env { k, t, m };
+        let (at, name) = if old_root {
+            ("/", "")
+        } else {
+            ("/tmp/t", "dir/only")
+        };
+        let at = Route::from_root(at);
+        let held = child.k.files.fs().held_there(&at).unwrap();
+        let mut root = Route::on(held.clone(), at.into_shown());
+        if !old_root {
+            root = root.join(name.as_bytes());
+        }
+        assert_eq!(enter(&mut child, &root), Ok(0));
+        let (new, put) = (e.put(0, "/tmp/n"), e.put(1, "/tmp/n/old"));
+        assert_eq!(e.call(PIVOT_ROOT, [new, put, 0, 0, 0]), 0);
+        if old_root {
+            assert!(!child.k.files.root_place().keeps_start());
+            assert_eq!(size(&mut child, CWD, "/name"), 12);
+        } else {
+            is_below(&mut child, &held, "/old/tmp/t/dir/only");
         }
     }
 }

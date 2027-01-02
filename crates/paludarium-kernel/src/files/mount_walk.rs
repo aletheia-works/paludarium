@@ -13,7 +13,7 @@ use crate::proc_mounts::View;
 use crate::syscalls::Context;
 use paludarium_host::FileStat;
 use paludarium_types::Errno;
-use paludarium_vfs::{GeneratedAt, NamespacedFs, Route};
+use paludarium_vfs::{GeneratedAt, NamespacedFs, Route, Walks};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -26,8 +26,8 @@ const MOST_LINKS: usize = 40;
 
 /// Where a link the kernel generates leads.
 enum Link {
-    /// To a file, by its path in the mount namespace with that number.
-    File(Vec<u8>, u64),
+    /// To a file, where it is in the mount namespace with that number.
+    File(Route, u64),
     /// To a file no path names, which its own link alone leads to.
     Unnamed,
     /// By its text, as any symbolic link.
@@ -38,10 +38,10 @@ enum Link {
     /// To a file, of a program or a descriptor, on no mount of a namespace: a
     /// memfd, or a file on a mount that was detached.
     Unmounted,
-    /// To a directory on a mount that was unmounted: by its path in the mount
-    /// namespace with this number, empty for one no path names. It is no
+    /// To a directory on a mount that was unmounted: where it is in the mount
+    /// namespace with this number, an empty path for one that none names. It is no
     /// mount's to change, but names below it are looked up.
-    Left(Vec<u8>, u64),
+    Left(Route, u64),
     /// To a file of the kernel's own that is on no mount to change.
     Other,
 }
@@ -73,6 +73,13 @@ impl Made {
 /// How a walk ended: with the path of a descriptor's link whose file no path
 /// names, or with none where the walk is.
 type Ended = Result<Option<Vec<u8>>, Unled>;
+/// Where a walk led.
+pub(super) enum Led {
+    /// To what this path names, from the root of the process.
+    Named(Vec<u8>),
+    /// To this place, in a directory below what covers it since.
+    Below(Route),
+}
 /// Why a walk leads to no file of the caller's mount namespace.
 pub(super) enum Unled {
     /// It fails on the way.
@@ -101,7 +108,7 @@ struct Walk<'a, 'b> {
     own: u64,
     namespace: u64,
     fs: Arc<NamespacedFs>,
-    path: Vec<u8>,
+    path: Route,
     made: Option<Made>,
     /// Whether a link of `/proc` jumped to a file by now.
     jumped: bool,
@@ -124,7 +131,7 @@ pub(super) fn led(
     dir: u64,
     raw: &[u8],
     (follow, directory): (bool, bool),
-) -> Ended {
+) -> Result<Option<Led>, Unled> {
     walked(c, dir, raw, (follow, directory)).0
 }
 /// Whether `raw` from `dir` ends at the `exe` link of a process whose
@@ -142,16 +149,18 @@ fn walked(
     dir: u64,
     raw: &[u8],
     (follow, directory): (bool, bool),
-) -> (Ended, bool) {
+) -> (Result<Option<Led>, Unled>, bool) {
     let Some((walk, ended)) = walk(c, dir, raw, (follow, directory)) else {
         return (Ok(None), false);
     };
     let led = match ended {
         Ok(None) if walk.namespace != walk.own => Err(Unled::Elsewhere {
-            shared: walk.fs.target(&walk.path).is_ok_and(|at| at.shared),
+            shared: walk.mount().is_ok_and(|at| at.shared),
         }),
-        Ok(None) => Ok(from_root(&c.files.root(), walk.path)),
-        ended => ended,
+        Ok(None) if walk.path.keeps_start() => Ok(Some(Led::Below(walk.path))),
+        Ok(None) => Ok(from_root(&c.files.root(), walk.path.into_shown()).map(Led::Named)),
+        Ok(Some(link)) => Ok(Some(Led::Named(link))),
+        Err(e) => Err(e),
     };
     (led, walk.removed)
 }
@@ -167,19 +176,19 @@ fn walk<'a, 'b>(
         return None;
     }
     let start = if raw.first() == Some(&b'/') {
-        Ok(c.files.root())
+        Ok(c.files.root_place())
     } else {
         // Its place on the mount that shows it, whose view the walk takes.
-        (c.files.named(dir, b".".to_vec())).map(Route::into_shown)
+        c.files.named(dir, b".".to_vec())
     };
-    let start = paludarium_vfs::normalize_path(&start.ok()?).ok()?;
+    let start = start.ok()?.normalized().ok()?;
     let own = c.files.mount_table().namespace_id();
     let fs = c.files.namespaced();
     let mut walk = Walk {
         c,
         own,
         namespace: own,
-        made: made_at(&fs, &c.files.root(), &start),
+        made: made_at(&fs, &c.files.root_place(), &start),
         fs,
         path: start,
         jumped: false,
@@ -202,9 +211,8 @@ fn from_root(root: &[u8], path: Vec<u8>) -> Option<Vec<u8>> {
     }
 }
 /// The file of the kernel's at the resolved `path`.
-fn made_at(fs: &NamespacedFs, root: &[u8], path: &[u8]) -> Option<Made> {
-    let (root, path) = (Route::from_root(root), Route::from_root(path));
-    super::generated_mount_at(fs, &root, &path).and_then(Made::at)
+fn made_at(fs: &NamespacedFs, root: &Route, path: &Route) -> Option<Made> {
+    super::generated_mount_at(fs, root, path).and_then(Made::at)
 }
 /// The names of `path`, the last one first.
 fn names(path: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
@@ -314,11 +322,11 @@ impl Walk<'_, '_> {
                 if pending.is_empty() {
                     self.may_follow(&here, &stat)?;
                 }
-                self.fs().follow_link(&self.path)?
+                self.walks().follow_link(&self.path)?
             };
             if text.first() == Some(&b'/') {
                 // The caller's root, wherever the walk is.
-                let root = self.c.files.root();
+                let root = self.c.files.root_place();
                 self.go_to(root, self.own)?;
             } else {
                 self.up();
@@ -336,25 +344,29 @@ impl Walk<'_, '_> {
         Ok(None)
     }
     /// The file system of the caller, or of the namespace the walk is in.
-    fn fs(&self) -> Arc<dyn paludarium_vfs::FileSystem> {
+    fn walks(&self) -> Walks {
         if self.namespace == self.own {
-            Arc::clone(self.c.files.fs().whole())
+            self.c.files.fs()
         } else {
-            Arc::clone(&self.fs) as Arc<dyn paludarium_vfs::FileSystem>
+            Walks::new(Arc::clone(&self.fs) as Arc<dyn paludarium_vfs::FileSystem>)
         }
     }
+    /// The mount the walk is at.
+    fn mount(&self) -> Result<paludarium_vfs::Target, Errno> {
+        self.fs.starting_in(&self.path).target(&self.path)
+    }
     /// The root `..` stops at: the caller's, which no other namespace has.
-    fn root(&self) -> Vec<u8> {
+    fn root(&self) -> Route {
         if self.namespace == self.own {
-            self.c.files.root()
+            self.c.files.root_place()
         } else {
-            b"/".to_vec()
+            Route::from_root("/")
         }
     }
     /// The file the walk is at, a link itself.
     fn stat(&self) -> Result<FileStat, Errno> {
         let Some(made) = &self.made else {
-            return self.fs().metadata(&self.path, false);
+            return self.walks().metadata(&self.path, false);
         };
         let found = crate::proc_mounts::viewing(made.view.clone(), || {
             super::generated_stat(self.c, &Route::from_root(&made.file[..]), false)
@@ -398,15 +410,11 @@ impl Walk<'_, '_> {
     /// Goes to `name` in the directory the walk is at. A mount there of
     /// other files than the kernel's covers what the kernel makes.
     fn enter(&mut self, name: &[u8]) {
-        let path = super::child_of(&self.path, name);
-        let at = self.fs.generated_mount_in(
-            &Route::from_root(self.root()),
-            &Route::from_root(&path[..]),
-            false,
-        );
+        let path = self.path.join(name);
+        let at = self.fs.generated_mount_in(&self.root(), &path, false);
         self.made = match at {
             Some(at) => Made::at(at),
-            None if self.fs().metadata(&path, false).is_ok() => None,
+            None if self.walks().metadata(&path, false).is_ok() => None,
             None => self.made.as_ref().and_then(|made| made.child(name)),
         };
         self.path = path;
@@ -414,19 +422,25 @@ impl Walk<'_, '_> {
     /// Goes to the directory above: no further than the root, and than the
     /// root of a mount that is on no other.
     fn up(&mut self) {
-        let alone = self
-            .fs
-            .target(&self.path)
-            .is_ok_and(|at| at.root && at.detached);
-        if self.path == self.root() || self.path == b"/" || alone {
-            return;
-        }
-        let at = self.path.iter().rposition(|&b| b == b'/').unwrap_or(0);
-        self.path.truncate(at.max(1));
+        let alone = self.mount().is_ok_and(|at| at.root && at.detached);
+        let root = self.root();
+        let walks = self.walks();
+        self.path = if self.path == root.shown() || alone {
+            // It stays there, and goes on into what is mounted on that since.
+            match walks.into_cover(&self.path) {
+                Some(top) => top,
+                None => return,
+            }
+        } else {
+            match walks.up(&self.path) {
+                Some(above) => above,
+                None => return,
+            }
+        };
         self.made = made_at(&self.fs, &self.root(), &self.path);
     }
     /// Goes to `path` in the mount namespace numbered `namespace`.
-    fn go_to(&mut self, path: Vec<u8>, namespace: u64) -> Result<(), Unled> {
+    fn go_to(&mut self, path: Route, namespace: u64) -> Result<(), Unled> {
         if namespace != self.namespace {
             self.fs = if namespace == self.own {
                 self.c.files.namespaced()
@@ -443,8 +457,9 @@ impl Walk<'_, '_> {
         Ok(())
     }
     /// `nd_jump_link` to `path` in the namespace numbered `namespace`.
-    fn jump(&mut self, path: Vec<u8>, namespace: u64) -> Result<(), Unled> {
-        self.go_to(super::jumped_to(path)?.into_shown(), namespace)
+    fn jump(&mut self, path: Route, namespace: u64) -> Result<(), Unled> {
+        super::jumped_to(path.to_vec())?;
+        self.go_to(path, namespace)
     }
     /// Where the link of the kernel's leads that the walk is at.
     fn generated_link(&mut self) -> Result<Link, Errno> {
@@ -468,7 +483,7 @@ impl Walk<'_, '_> {
             Some(entry @ (OwnEntry::Cwd | OwnEntry::Root)) => {
                 self.jumped = true;
                 let path = super::own_link(c, entry).ok_or(Errno::ENOENT)?;
-                return Ok(Link::File(path, self.own));
+                return Ok(Link::File(super::own_led(c, entry, path)?, self.own));
             }
             Some(OwnEntry::Exe) => {
                 self.jumped = true;
@@ -500,8 +515,14 @@ impl Walk<'_, '_> {
                 let path = tasks::link(&task, at.entry).ok_or(Errno::ENOENT)??;
                 let mounts = tasks::namespace(&task, crate::namespaces::Entry::Mnt);
                 let mounts = mounts.ok_or(Errno::ENOENT)?;
-                let table = crate::namespaces::mount_table(&mounts, c.files);
-                Ok(Link::File(path, table.namespace_id()))
+                let namespace = crate::namespaces::mount_table(&mounts, c.files).namespace_id();
+                let path = super::jumped_to(path)?;
+                // Where it is on its mount, which is one of the caller's alone.
+                let path = match namespace == self.own {
+                    true => tasks::place(c, &task, at.entry, path),
+                    false => path,
+                };
+                Ok(Link::File(path, namespace))
             }
             TaskEntry::ThreadLink | TaskEntry::NetLink | TaskEntry::MountsLink => {
                 let task = tasks::find(c, &at)?;
@@ -523,12 +544,10 @@ impl Walk<'_, '_> {
         }
         let namespace = held.or(d.mount_namespace).unwrap_or(self.own);
         let path = match d.shown.clone() {
-            Some(shown) => shown,
+            Some(shown) => Route::from_root(shown),
             None => match super::descriptor_place(self.c.files, d)? {
-                Some(path) if !path.keeps_start() => path.into_shown(),
-                // Below what covers it since: these calls go by paths.
-                Some(_) => return Ok(Link::Unnamed),
-                None if held.is_none() => Vec::new(),
+                Some(path) => path,
+                None if held.is_none() => Route::from_root(""),
                 None => return Ok(Link::Unnamed),
             },
         };
@@ -538,10 +557,8 @@ impl Walk<'_, '_> {
         self.jumped = true;
         Ok(Link::File(path, namespace))
     }
-    /// Where the `exe` link of a process that runs `program` leads. One in a
-    /// directory that a mount covers is told as a removed one: no path leads
-    /// to it. One that is itself mounted on is, as these calls go on to the
-    /// mount there.
+    /// Where the `exe` link of a process that runs `program` leads, also in a
+    /// directory that a mount covers.
     fn program(&self, program: &crate::program_name::ProgramName) -> Link {
         if let Some(d) = program.descriptor() {
             if super::on_no_mount(&d) {
@@ -560,27 +577,30 @@ impl Walk<'_, '_> {
                     return Link::Removed(false);
                 }
                 return match super::descriptor_followed(self.c.files, d) {
-                    Ok(super::Followed::Path { path, .. }) if !path.keeps_start() => {
-                        Link::File(path.into_shown(), self.own)
-                    }
+                    Ok(super::Followed::Path { path, .. }) => Link::File(path, self.own),
                     _ => Link::Removed(false),
                 };
             }
-            if held == Some(self.own)
-                && match super::descriptor_followed(self.c.files, d) {
-                    Ok(super::Followed::File(_)) => true,
-                    Ok(super::Followed::Path { path, .. }) => path.keeps_start(),
-                    Err(_) => false,
+            if held == Some(self.own) {
+                match super::descriptor_followed(self.c.files, d) {
+                    Ok(super::Followed::Path { path, .. }) if path.keeps_start() => {
+                        return Link::File(path, self.own);
+                    }
+                    // One that is itself mounted on is there: these calls go on to
+                    // the mount.
+                    Ok(super::Followed::File(_))
+                        if !program.followed().is_some_and(|(path, _)| {
+                            self.fs.target(&path).is_ok_and(|at| at.root)
+                        }) =>
+                    {
+                        return Link::Removed(false);
+                    }
+                    _ => {}
                 }
-                && !program
-                    .followed()
-                    .is_some_and(|(path, _)| self.fs.target(&path).is_ok_and(|at| at.root))
-            {
-                return Link::Removed(false);
             }
         }
         match program.followed() {
-            Some((path, namespace)) => Link::File(path, namespace),
+            Some((path, namespace)) => Link::File(Route::from_root(path), namespace),
             None => Link::Removed(program.namespace().is_some_and(|of| of != self.own)),
         }
     }

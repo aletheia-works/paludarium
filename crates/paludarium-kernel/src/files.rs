@@ -235,8 +235,9 @@ pub struct Files {
     /// or none when it went through no such link ([`Self::jumped`]).
     /// Emptied as each call begins.
     jumps: std::cell::RefCell<Vec<Jump>>,
-    /// The directories those links led to that something covers since.
-    jumped_to: std::cell::RefCell<Vec<Route>>,
+    /// The directories those links led to that something covers since, each by the
+    /// part of such a path that leads there.
+    jumped_to: std::cell::RefCell<Vec<LedWay>>,
     /// The paths the current call read through links of `/proc` or `/dev`,
     /// each with how many links the walk followed to get there
     /// ([`Self::links_used`]). Emptied as each call begins.
@@ -289,7 +290,7 @@ type Jump = (Vec<u8>, Option<usize>);
 /// aside while a request of an io_uring runs, a call of its own.
 pub(crate) struct CallWalks {
     jumps: Vec<Jump>,
-    jumped_to: Vec<Route>,
+    jumped_to: Vec<LedWay>,
     link_counts: Vec<(Vec<u8>, usize)>,
     led: Vec<LedWay>,
     starts: Starts,
@@ -1698,13 +1699,33 @@ impl Files {
     /// where that is below what covers it since.
     pub(crate) fn led_to(&self, path: &[u8]) -> Route {
         let led = self.jumped_to.borrow();
-        let below = led.iter().rev().find(|place| place.shown() == path);
-        below.cloned().unwrap_or_else(|| Route::from_root(path))
+        let below = led.iter().rev().find(|(text, _)| text == path);
+        below.map_or_else(|| Route::from_root(path), |(_, place)| place.clone())
+    }
+    /// The path by which the rest of the call finds `led`, where the walk of a mount's
+    /// path ended. One below what covers it since has a path that none the call read
+    /// has, as those begin with one slash, and no other such one.
+    fn named_led(&self, led: mount_walk::Led) -> Vec<u8> {
+        let name = match led {
+            mount_walk::Led::Named(name) => name,
+            mount_walk::Led::Below(place) => {
+                let mut led = self.jumped_to.borrow_mut();
+                let mut name = vec![b'/'; led.len() + 1];
+                name.extend_from_slice(&place);
+                led.push((name.clone(), place));
+                name
+            }
+        };
+        self.jumps
+            .borrow_mut()
+            .push((name.clone(), Some(name.len())));
+        name
     }
     /// A walk of the call is at `path`, `landed` of it a magic link's target.
     fn jumps_to(&self, path: &Route, landed: Option<usize>) {
         if let Some(landed) = landed.filter(|_| path.keeps_start()) {
-            self.jumped_to.borrow_mut().push(path.prefix(landed));
+            let led = path.prefix(landed);
+            self.jumped_to.borrow_mut().push((led.to_vec(), led));
         }
         self.jumps.borrow_mut().push((path.to_vec(), landed));
     }
@@ -3389,11 +3410,7 @@ fn mount_name_in(
         return Ok(path_read(c, raw)?);
     };
     // The walk went on from where the link led, and searched the rest.
-    c.files
-        .jumps
-        .borrow_mut()
-        .push((led.clone(), Some(led.len())));
-    Ok(led)
+    Ok(c.files.named_led(led))
 }
 /// [`mount_name`] for a call that takes the mount whose root `raw` is, which
 /// a removed program is not ([`names_removed`]).
@@ -4587,14 +4604,14 @@ fn lookup_mount(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result
 }
 /// The target of `mount` or `umount2` at `ptr`, as `user_path_at` finds it
 /// (search permission on the way, then the file; its last link followed
-/// with `follow`, as `LOOKUP_FOLLOW`): its resolved path from the machine's
-/// root, or none for `/proc` and `/dev`, which the kernel generates and no
-/// mount holds.
+/// with `follow`, as `LOOKUP_FOLLOW`): its resolved path, from the machine's
+/// root or from a directory below what covers it since, or none for `/proc` and
+/// `/dev`, which the kernel generates and no mount holds.
 pub(crate) fn mount_target(
     c: &Context<'_>,
     ptr: u64,
     follow: bool,
-) -> Result<Option<Vec<u8>>, Errno> {
+) -> Result<Option<Route>, Errno> {
     let raw = mount_name(c, AT_FDCWD, string(c, ptr)?, follow)?;
     mount_path(c, raw, follow)
 }
@@ -4665,8 +4682,8 @@ pub(crate) fn mount_directory(c: &Context<'_>, ptr: u64) -> Result<MountDirector
 }
 /// A directory `pivot_root` is given.
 pub(crate) enum MountDirectory {
-    /// Its resolved path from the machine's root.
-    Here(Vec<u8>),
+    /// Its resolved path ([`mount_target`]).
+    Here(Route),
     /// One of the kernel's own that is on no mount to change.
     Generated,
     /// One in another mount namespace, on a `shared` mount or not.
@@ -5121,17 +5138,17 @@ pub(crate) fn names_dev(c: &Context<'_>, ptr: u64) -> Result<bool, Errno> {
 /// the root of a bind mount whose source was removed.
 pub(crate) fn takes_no_mount(
     c: &Context<'_>,
-    found: Option<&[u8]>,
+    found: Option<&Route>,
     (dir, raw): (u64, Vec<u8>),
     follow: bool,
 ) -> Result<bool, Errno> {
     Ok(match found {
         Some(found) => {
-            let namespaced = c.files.namespaced();
+            let namespaced = c.files.namespaced().starting_in(found);
             namespaced.on_unmounted(found)
                 || namespaced.on_removed_root(found, follow).is_some()
                 || namespaced
-                    .generated_in(&c.files.root_place(), &Route::from_root(found), false)
+                    .generated_in(&c.files.root_place(), found, false)
                     .is_some_and(|at| crate::proc::takes_no_mount(&at.file))
         }
         None => crate::proc::takes_no_mount(&place_at(c, dir, raw, follow)?),
@@ -5365,7 +5382,7 @@ pub(crate) fn mount_path(
     c: &Context<'_>,
     raw: Vec<u8>,
     follow: bool,
-) -> Result<Option<Vec<u8>>, Errno> {
+) -> Result<Option<Route>, Errno> {
     mount_path_in(c, (-100i32) as u64, raw, follow)
 }
 /// [`mount_path`] of `raw` from the directory `dir` names, or with `empty`
@@ -5377,7 +5394,7 @@ pub(crate) fn mount_at(
     raw: Vec<u8>,
     follow: bool,
     empty: bool,
-) -> Result<Option<Vec<u8>>, Errno> {
+) -> Result<Option<Route>, Errno> {
     if !raw.is_empty() {
         return mount_path_in(c, dir, raw, follow);
     }
@@ -5393,7 +5410,13 @@ pub(crate) fn mount_at(
     if !shows_its_devpts(c.files, &d) {
         return Err(Errno::ENOENT);
     }
-    mount_path_in(c, (-100i32) as u64, d.shown.unwrap_or(d.path), false)
+    let text = d.shown.clone().unwrap_or_else(|| d.path.clone());
+    // Below what covers it since, by where it is on its mount.
+    let below = descriptor_place(c.files, d).ok().flatten();
+    if let Some(place) = below.filter(Route::keeps_start) {
+        return mount_place(c, place, false);
+    }
+    mount_path_in(c, (-100i32) as u64, text, false)
 }
 /// Whether the file of descriptor `fd` is on one of the kernel's internal
 /// mounts ([`Internal`]), which are in no mount namespace: a pipe, a memfd or
@@ -5407,12 +5430,13 @@ pub(crate) fn on_internal_mount(c: &Context<'_>, fd: u64) -> Result<bool, Errno>
 /// last link followed with `follow`) in a mount of `/proc` or `/dev`, or of
 /// a file in them, that `mount` made; none for any other path, and for a
 /// file that is not there `ENOENT`.
-fn in_a_mount(c: &Context<'_>, p: &Route, follow: bool) -> Result<Option<Vec<u8>>, Errno> {
+fn in_a_mount(c: &Context<'_>, p: &Route, follow: bool) -> Result<Option<Route>, Errno> {
     let root = c.files.root_place();
-    let shown = c.files.namespaced().generated_in(&root, p, follow);
-    if !shown.is_some_and(|at| !at.kernel_own) {
+    let namespaced = c.files.namespaced();
+    let shown = namespaced.generated_in(&root, p, follow);
+    let Some(at) = shown.filter(|at| !at.kernel_own) else {
         return Ok(None);
-    }
+    };
     let Some((file, place)) = generated_place(c, p, follow) else {
         return Ok(None);
     };
@@ -5422,16 +5446,16 @@ fn in_a_mount(c: &Context<'_>, p: &Route, follow: bool) -> Result<Option<Vec<u8>
         return Ok(None);
     }
     generated_stat(c, &file, follow)?.ok_or(Errno::ENOENT)?;
-    Ok(Some(place))
+    Ok(Some(on_its_mount(&namespaced, p, &at, place)))
 }
 /// The mount table, told the types of those of the resolved `paths` that
 /// are files the kernel generates ([`paludarium_vfs::NamespacedFs::telling`]).
-pub(crate) fn telling_types(c: &Context<'_>, paths: &[&[u8]]) -> paludarium_vfs::NamespacedFs {
+pub(crate) fn telling_types(c: &Context<'_>, paths: &[&Route]) -> paludarium_vfs::NamespacedFs {
     let namespaced = c.files.namespaced();
     let root = c.files.root_place();
     let types = paths.iter().filter_map(|path| {
         let at = namespaced
-            .generated_in(&root, &Route::from_root(*path), true)
+            .generated_in(&root, path, true)
             .filter(|at| !at.kernel_own)?;
         let view = crate::proc_mounts::View::of(at.instance, at.kept.as_ref());
         let stat = crate::proc_mounts::viewing(view, || {
@@ -5440,13 +5464,13 @@ pub(crate) fn telling_types(c: &Context<'_>, paths: &[&[u8]]) -> paludarium_vfs:
         .ok()
         .flatten()?
         .0;
-        Some((path.to_vec(), stat.mode & 0o170000 == 0o040000))
+        Some((at.unique, path.to_vec(), stat.mode & 0o170000 == 0o040000))
     });
     namespaced.telling(types.collect())
 }
 /// Whether the resolved `path` of a mount's source or target is a directory,
 /// of a file the kernel generates too.
-pub(crate) fn mounts_directory(c: &Context<'_>, path: &[u8]) -> Result<bool, Errno> {
+pub(crate) fn mounts_directory(c: &Context<'_>, path: &Route) -> Result<bool, Errno> {
     telling_types(c, &[path]).directory(path)
 }
 /// `EOPNOTSUPP` for a mount of `source` (none for a new tmpfs) on the
@@ -5455,13 +5479,13 @@ pub(crate) fn mounts_directory(c: &Context<'_>, path: &[u8]) -> Result<bool, Err
 /// seen.
 pub(crate) fn seen_where_mounted(
     c: &Context<'_>,
-    source: Option<&[u8]>,
-    target: &[u8],
+    source: Option<&Route>,
+    target: &Route,
 ) -> Result<(), Errno> {
-    let generates = |path: &[u8]| {
+    let generates = |path: &Route| {
         c.files
             .namespaced()
-            .generated_in(&c.files.root_place(), &Route::from_root(path), true)
+            .generated_in(&c.files.root_place(), path, true)
             .is_some()
     };
     if Generated::of(target).made() && !source.is_some_and(generates) {
@@ -5474,8 +5498,12 @@ fn mount_path_in(
     dir: u64,
     raw: Vec<u8>,
     follow: bool,
-) -> Result<Option<Vec<u8>>, Errno> {
+) -> Result<Option<Route>, Errno> {
     let p = lookup_mount(c, dir, raw, follow)?;
+    mount_place(c, p, follow)
+}
+/// [`mount_path_in`] of the place `p` its lookup found.
+fn mount_place(c: &Context<'_>, p: Route, follow: bool) -> Result<Option<Route>, Errno> {
     let p = match descriptor_shown(c, &p, follow)? {
         Some(shown) => Route::from_root(shown),
         None => match followed(c, &p, follow)? {
@@ -5500,6 +5528,8 @@ fn mount_path_in(
     c.files.fs().metadata(&p, follow)?;
     let resolved = if follow {
         resolved(c.files, &p)
+    } else if p.keeps_start() {
+        resolved_but_last(c.files, &p)
     } else {
         let p = Route::from_root(paludarium_vfs::normalize_in(&c.files.root(), &p)?);
         match p.iter().rposition(|&b| b == b'/') {
@@ -5510,7 +5540,17 @@ fn mount_path_in(
             _ => Some(p),
         }
     };
-    (resolved.map(|p| Some(p.into_shown()))).ok_or(Errno::ENOENT)
+    resolved.map(Some).ok_or(Errno::ENOENT)
+}
+/// [`resolved`] of `p`, whose last name stays as it is, a link too.
+fn resolved_but_last(files: &Files, p: &Route) -> Option<Route> {
+    let named = p.prefix(crate::permissions::trimmed(p).len());
+    let (start, rest) = named.parted();
+    let at = start.len() + rest.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
+    match &named[at..] {
+        b"" | b"." | b".." => resolved(files, &named),
+        name => Some(resolved(files, &named.prefix(at))?.join(name)),
+    }
 }
 /// `name` in directory `dir`.
 fn child_of(dir: &[u8], name: &[u8]) -> Vec<u8> {
@@ -15819,7 +15859,10 @@ pub(crate) fn open_with(
     // Nothing returns until these are put back.
     let earlier = searched.map(|at| {
         if p.keeps_start() {
-            c.files.jumped_to.borrow_mut().push(p.prefix(at));
+            c.files
+                .jumped_to
+                .borrow_mut()
+                .push((raw[..at].to_vec(), p.prefix(at)));
         }
         c.files.jumps.replace(vec![(raw.clone(), Some(at))])
     });

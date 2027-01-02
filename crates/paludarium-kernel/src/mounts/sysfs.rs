@@ -9,7 +9,7 @@ use paludarium_types::Errno;
 use super::{CAP_SYS_ADMIN, MS_RDONLY, Refused, Value, common_flag, common_flags};
 use crate::namespaces::Namespace;
 use crate::syscalls::Context;
-use paludarium_vfs::GeneratedSuper;
+use paludarium_vfs::{GeneratedSuper, Route};
 
 pub(super) use crate::sysfs::KIND;
 
@@ -87,7 +87,7 @@ impl Sysfs {
     pub(super) fn mount(
         self,
         c: &Context<'_>,
-        (target, refused): (&[u8], bool),
+        (target, refused): (&Route, bool),
         sb_flags: u64,
         mount_flags: u32,
     ) -> Result<u64, Errno> {
@@ -97,7 +97,7 @@ impl Sysfs {
         if !super::check_mnt(c, &c.group.namespaces(c.tid).mnt) {
             return Err(Errno::EINVAL);
         }
-        let namespaced = crate::files::telling_types(c, &[target]);
+        let namespaced = crate::files::telling_types(c, &[target]).starting_in(target);
         if namespaced.directory(target)? {
             crate::files::seen_where_mounted(c, None, target)?;
         }

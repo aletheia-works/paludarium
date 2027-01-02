@@ -2157,6 +2157,7 @@ pub struct Target {
 }
 
 /// The filesystem through a mount namespace's table.
+#[derive(Clone)]
 pub struct NamespacedFs {
     /// The machine's filesystem from its root.
     lower: Arc<dyn FileSystem>,
@@ -2179,13 +2180,19 @@ pub struct NamespacedFs {
     lower_devices: bool,
     /// What the kernel told of the types of its own files
     /// ([`Self::telling`]).
-    types: Vec<(Vec<u8>, bool)>,
+    types: Vec<ToldType>,
     /// The directory that paths into it start in, below what covers it
     /// ([`FileSystem::below`]).
     below: Option<Below>,
+    /// The same for the source of a call that also has a target, whose paths start
+    /// in `below` ([`Self::between`]).
+    source_below: Option<Below>,
     /// The writer that allows changes ([`FileSystem::allowed_by`]).
     allowed: Option<MountPin>,
 }
+/// What the kernel told of the type of a file of its own: the unique ID of the
+/// mount that shows it, its resolved path there, and whether it is a directory.
+pub type ToldType = (u64, Vec<u8>, bool);
 /// A directory by its mount, which something may cover.
 #[derive(Clone)]
 struct Below {
@@ -2252,6 +2259,7 @@ impl NamespacedFs {
             failfs: false,
             types: Vec::new(),
             below: None,
+            source_below: None,
             allowed: None,
         }
     }
@@ -2262,17 +2270,18 @@ impl NamespacedFs {
     /// This one for paths into the directory of `below`.
     fn starting(&self, below: Below) -> Self {
         Self {
-            lower: Arc::clone(&self.lower),
-            view: Arc::clone(&self.view),
-            settled: self.settled.clone(),
-            table: Arc::clone(&self.table),
-            root: self.root.clone(),
-            root_from: self.root_from.clone(),
-            failfs: self.failfs,
-            lower_devices: self.lower_devices,
-            types: self.types.clone(),
             below: Some(below),
+            source_below: None,
             allowed: None,
+            ..self.clone()
+        }
+    }
+    /// This one for the source's path of a call that also has a target
+    /// ([`Self::between`]).
+    fn of_source(&self) -> Self {
+        Self {
+            below: self.source_below.clone(),
+            ..self.clone()
         }
     }
     fn fast(&self) -> bool {
@@ -3078,6 +3087,19 @@ impl NamespacedFs {
         }
         Ok(loc)
     }
+    /// [`Self::walk_to_mount`] of where a mount goes: on top of what is on the
+    /// directory that the path starts in too, as `do_lock_mount` finds it.
+    fn walk_to_point(&self, entries: &[Entry], path: &[u8], follow: bool) -> Result<Loc, Errno> {
+        let loc = self.walk_to_mount(entries, path, follow)?;
+        if self.below.is_none() {
+            return Ok(loc);
+        }
+        let top = self.cross(entries, loc);
+        if self.root_is_gone(entries, &top) {
+            return Err(Errno::ENOENT);
+        }
+        Ok(top)
+    }
     /// The trailing-slash check of a name to remove: it must be a directory.
     fn trailing_directory(&self, entries: &[Entry], path: &[u8]) -> Result<(), Errno> {
         if path.last() == Some(&b'/') {
@@ -3734,7 +3756,7 @@ impl NamespacedFs {
     pub fn mount(&self, path: &[u8], new: NewTmpfs) -> Result<(), Errno> {
         self.swept();
         let entries = self.table.snapshot();
-        let loc = self.walk_to_mount(&entries, path, true)?;
+        let loc = self.walk_to_point(&entries, path, true)?;
         if !self.is_directory(&entries, &loc)? {
             return Err(Errno::ENOTDIR);
         }
@@ -3968,8 +3990,8 @@ impl NamespacedFs {
     pub fn bind(&self, source: &[u8], target: &[u8], recurse: bool) -> Result<(), Errno> {
         self.swept();
         let entries = self.table.snapshot();
-        let from = self.walk_to_mount(&entries, source, true)?;
-        let to = self.walk_to_mount(&entries, target, true)?;
+        let from = (self.of_source()).walk_to_mount(&entries, source, true)?;
+        let to = self.walk_to_point(&entries, target, true)?;
         let parent = self.entry(&entries, &to);
         let of = Copied {
             recurse,
@@ -4195,7 +4217,7 @@ impl NamespacedFs {
     ) -> Result<(), Errno> {
         self.swept();
         let entries = self.table.snapshot();
-        let from_loc = self.walk(&entries, from, follow_from, false, true)?;
+        let from_loc = (self.of_source()).walk(&entries, from, follow_from, false, true)?;
         let to_loc = self.walk(&entries, to, follow_to, false, true)?;
         let (a, b) = (
             self.entry(&entries, &from_loc),
@@ -4381,12 +4403,12 @@ impl NamespacedFs {
     ) -> Result<Vec<Vec<u8>>, Errno> {
         self.swept();
         let entries = self.table.snapshot();
-        let from = self.walk(&entries, source, follow_source, false, true)?;
+        let from = (self.of_source()).walk(&entries, source, follow_source, false, true)?;
         let old = self.entry(&entries, &from);
         if old.point != from.path {
             return Err(Errno::EINVAL);
         }
-        let to = self.walk_to_mount(&entries, target, follow_target)?;
+        let to = self.walk_to_point(&entries, target, follow_target)?;
         let directory = |loc: &Loc| self.is_directory(&entries, loc);
         if directory(&from)? != directory(&to)? {
             return Err(Errno::EINVAL);
@@ -4587,11 +4609,16 @@ impl NamespacedFs {
     ) -> Result<Vec<Vec<u8>>, Errno> {
         self.swept();
         let entries = self.table.snapshot();
-        let new_loc = self.walk(&entries, new, true, false, true)?;
+        let new_loc = (self.of_source()).walk(&entries, new, true, false, true)?;
         let old_loc = put_old
-            .map(|put_old| self.walk_to_mount(&entries, put_old, true))
+            .map(|put_old| self.walk_to_point(&entries, put_old, true))
             .transpose()?;
-        let root_loc = self.walk(&entries, root, true, false, true)?;
+        // Its own may be below what covers it since.
+        let root_loc = if self.root_from.is_some() && *root == self.root {
+            self.root_loc(&entries)
+        } else {
+            self.walk(&entries, root, true, false, true)?
+        };
         let new_mnt = self.entry(&entries, &new_loc);
         let old = old_loc.map(|loc| (self.entry(&entries, &loc), loc.path));
         let root_mnt = self.entry(&entries, &root_loc);
@@ -5641,6 +5668,7 @@ impl FileSystem for NamespacedFs {
             lower_devices: self.lower_devices,
             types: Vec::new(),
             below: None,
+            source_below: None,
             allowed: None,
         }))
     }
@@ -5656,6 +5684,7 @@ impl FileSystem for NamespacedFs {
             lower_devices: self.lower_devices,
             types: Vec::new(),
             below: None,
+            source_below: None,
             allowed: None,
         }))
     }
@@ -5705,6 +5734,7 @@ impl FileSystem for NamespacedFs {
             lower_devices: self.lower_devices,
             types: self.types.clone(),
             below: self.below.clone(),
+            source_below: None,
             allowed: Some(writer.clone()),
         }))
     }

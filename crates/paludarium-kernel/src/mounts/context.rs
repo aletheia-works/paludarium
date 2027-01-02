@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr};
-use paludarium_vfs::{NewTmpfs, mount_flags as mnt};
+use paludarium_vfs::{NewTmpfs, Route, mount_flags as mnt};
 
 use super::bpffs::{self, Bpffs};
 use super::devptsfs::{self, Devpts};
@@ -343,7 +343,7 @@ fn fspick(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64, Er
             crate::devices::Entry::Pts,
         )? =>
         {
-            b"/dev/pts".to_vec()
+            Route::from_root("/dev/pts")
         }
         None if crate::files::names_node_at(
             c,
@@ -352,10 +352,10 @@ fn fspick(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64, Er
             crate::devices::Entry::Directory,
         )? =>
         {
-            b"/dev".to_vec()
+            Route::from_root("/dev")
         }
         None if crate::files::names_proc_at(c, dfd, raw.clone(), follow, empty)? => {
-            b"/proc".to_vec()
+            Route::from_root("/proc")
         }
         // The queues' file system is not supported.
         None if crate::files::names_node_at(
@@ -370,7 +370,7 @@ fn fspick(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64, Er
         // Another file the kernel generates is no mount's root.
         None => return Err(Errno::EINVAL),
     };
-    let target = c.files.namespaced().target(&found)?;
+    let target = (c.files.namespaced().starting_in(&found)).target(&found)?;
     if !target.root {
         return Err(Errno::EINVAL);
     }
@@ -909,7 +909,8 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
     if namespace {
         // The namespace has a copy of the mount, which then goes; the
         // context reconfigures the copy's superblock, the same one.
-        let (fd, _, table) = super::namespace_from(c, (&point, false), false, cloexec)?;
+        let (fd, _, table) =
+            super::namespace_from(c, (&Route::from_root(point), false), false, cloexec)?;
         if let Purpose::Reconfigure { held, .. } = &mut state.purpose {
             *held = Some(table);
         }

@@ -3,6 +3,7 @@
 //! before the mount is made, and the mount itself, whose files are those of
 //! the kernel's own `/proc` ([`crate::files::proc_root`]).
 use paludarium_types::Errno;
+use paludarium_vfs::Route;
 
 use super::{Refused, Value, common_flag, common_flags};
 use crate::proc_mounts::{
@@ -184,7 +185,7 @@ impl Procfs {
     pub(super) fn mount(
         self,
         c: &Context<'_>,
-        target: &[u8],
+        target: &Route,
         refused: bool,
         sb_flags: u64,
         mount_flags: u32,
@@ -193,7 +194,7 @@ impl Procfs {
         if !Self::capable(c) {
             return Err(Errno::EPERM);
         }
-        let namespaced = c.files.namespaced();
+        let namespaced = c.files.namespaced().starting_in(target);
         let locks = super::revealing(c, KIND, mount_flags)?;
         super::lock_mount(c, refused)?;
         if !super::check_mnt(c, &namespaces.mnt) {

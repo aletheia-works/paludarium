@@ -460,7 +460,7 @@ impl NamespacedFs {
     ) -> Result<(), Errno> {
         self.swept();
         let entries = self.table.snapshot();
-        let to = self.walk_to_mount(&entries, target, true)?;
+        let to = self.walk_to_point(&entries, target, true)?;
         let parent = self.entry(&entries, &to).id();
         let directory = source.stat.mode & S_IFMT == S_IFDIR;
         let of = Copied {
@@ -715,7 +715,7 @@ impl NamespacedFs {
     ) -> Result<(), Errno> {
         self.swept();
         let entries = self.table.snapshot();
-        let loc = self.walk_to_mount(&entries, path, true)?;
+        let loc = self.walk_to_point(&entries, path, true)?;
         let shared = state.device.is_some();
         let parent = self.entry(&entries, &loc);
         if shared && parent.point == loc.path && Arc::ptr_eq(&parent.token.state, &state) {
@@ -1114,68 +1114,74 @@ impl NamespacedFs {
     /// The same file system for paths into where `place` starts.
     #[must_use]
     pub fn starting_in(&self, place: &Route) -> Self {
-        self.started_at(&Route::from_root(&self.root[..]), place)
+        Self {
+            below: self.below_in(place),
+            source_below: None,
+            allowed: None,
+            ..self.clone()
+        }
     }
     /// The same file system for a process whose root is the directory `root`,
     /// and for paths into where `path` starts.
     fn started_at(&self, root: &Route, path: &Route) -> Self {
-        let entries = self.table.snapshot();
-        // One whose mount is not here is walked by its text.
-        let below = |place: &Route| {
-            let (on, path) = place.start()?;
-            let below = Below {
-                on: on.unique(),
-                path: path.to_vec(),
-                other: None,
-            };
-            below.found(&entries).map(|_| below)
-        };
         // The walk reads only the machine's file system and the table.
         Self {
-            lower: Arc::clone(&self.lower),
-            view: Arc::clone(&self.view),
-            settled: self.settled.clone(),
-            table: Arc::clone(&self.table),
             root: root.to_vec(),
-            root_from: below(root),
+            root_from: self.below_in(root),
             failfs: false,
-            lower_devices: self.lower_devices,
             types: Vec::new(),
-            below: below(path),
+            below: self.below_in(path),
+            source_below: None,
             allowed: None,
+            ..self.clone()
         }
     }
-    /// The same file system, told which of the resolved paths `types`
-    /// names directories (true) and which other files: those of the files
-    /// the kernel generates, whose names alone a mount of them shows here.
+    /// Where `place` starts below what covers it: none for one whose mount is not
+    /// here, which is walked by its text.
+    fn below_in(&self, place: &Route) -> Option<Below> {
+        let (on, path) = place.start()?;
+        let below = Below {
+            on: on.unique(),
+            path: path.to_vec(),
+            other: None,
+        };
+        below.found(&self.table.snapshot()).map(|_| below)
+    }
+    /// The same file system for a call on the paths of `source` and `target`, each
+    /// from where it starts: [`Self::bind`], [`Self::move_mount`] and the like, and
+    /// [`Self::pivot_root`], whose new root is its source.
     #[must_use]
-    pub fn telling(&self, types: Vec<(Vec<u8>, bool)>) -> Self {
+    pub fn between(&self, source: &Route, target: &Route) -> Self {
         Self {
-            lower: Arc::clone(&self.lower),
-            view: Arc::clone(&self.view),
-            settled: self.settled.clone(),
-            table: Arc::clone(&self.table),
-            root: self.root.clone(),
-            root_from: self.root_from.clone(),
-            failfs: self.failfs,
-            lower_devices: self.lower_devices,
+            below: self.below_in(target),
+            source_below: self.below_in(source),
+            ..self.clone()
+        }
+    }
+    /// The same file system, told the types of files the kernel generates, whose
+    /// names alone a mount of them shows here.
+    #[must_use]
+    pub fn telling(&self, types: Vec<ToldType>) -> Self {
+        Self {
             types,
-            below: self.below.clone(),
             allowed: None,
+            ..self.clone()
         }
     }
     /// Whether the resolved `path` is a directory, its last link and the
     /// mounts on it gone into, as the kernel told of it ([`Self::telling`]).
-    pub fn directory(&self, path: &[u8]) -> Result<bool, Errno> {
+    pub fn directory(&self, path: &Route) -> Result<bool, Errno> {
         let entries = self.table.snapshot();
-        let loc = self.walk(&entries, path, true, false, true)?;
+        let loc = (self.starting_in(path)).walk(&entries, path, true, false, true)?;
         self.is_directory(&entries, &loc)
     }
     /// Whether what is at `loc` is a directory, as the kernel told of it
     /// ([`Self::telling`]) or as its file system says.
     pub(super) fn is_directory(&self, entries: &[Entry], loc: &Loc) -> Result<bool, Errno> {
-        match self.types.iter().find(|(path, _)| *path == loc.path) {
-            Some((_, directory)) => Ok(*directory),
+        let on = self.entry(entries, loc).token.unique;
+        let told = (self.types.iter()).find(|(mount, path, _)| *mount == on && *path == loc.path);
+        match told {
+            Some((.., directory)) => Ok(*directory),
             None => Ok(self.lstat(entries, loc)?.mode & S_IFMT == S_IFDIR),
         }
     }

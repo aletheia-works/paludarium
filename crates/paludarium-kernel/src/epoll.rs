@@ -473,6 +473,7 @@ impl EpollInstance {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if !matches!(op, 1..=3) {
+            file.readiness()?;
             return Err(Errno::EINVAL);
         }
         let identity = Self::identity(&file);
@@ -495,7 +496,12 @@ impl EpollInstance {
         match op {
             1 if state.interests.contains_key(&key) => return Err(Errno::EEXIST),
             2 => {
-                state.remove(key).ok_or(Errno::ENOENT)?;
+                if state.remove(key).is_none() {
+                    // Nothing that cannot be polled is here.
+                    drop(state);
+                    file.readiness()?;
+                    return Err(Errno::ENOENT);
+                }
             }
             3 if !state.interests.contains_key(&key) => return Err(Errno::ENOENT),
             _ => {
@@ -727,10 +733,12 @@ pub(crate) fn event_from(bytes: &[u8; 12]) -> (u32, u64) {
     )
 }
 
-/// `epoll_ctl(epfd, op, fd, event)`: the epoll descriptor, then the target,
-/// as `fdget` takes them (`EBADF` for `O_PATH`), then the event unless `op`
-/// is `EPOLL_CTL_DEL`. io_uring's `IORING_OP_EPOLL_CTL` read its event
-/// already, so its `event` gives what it read.
+/// `epoll_ctl(epfd, op, fd, event)`: the event unless `op` is
+/// `EPOLL_CTL_DEL`, then the epoll descriptor and the target, as `fdget`
+/// takes them (`EBADF` for `O_PATH`), then whether the target can be polled
+/// (`EPERM`) and the first is an epoll (`EINVAL`, `do_epoll_ctl_file`).
+/// io_uring's `IORING_OP_EPOLL_CTL` read its event already, so its `event`
+/// gives what it read.
 pub(crate) fn control(
     c: &mut Context<'_>,
     epfd: u64,
@@ -738,20 +746,20 @@ pub(crate) fn control(
     fd: u64,
     event: impl FnOnce(&Context<'_>) -> Result<(u32, u64), Errno>,
 ) -> Result<(), Errno> {
+    let (events, data) = if op == 2 { (0, 0) } else { event(c)? };
     let d = c.files.descriptor(epfd)?;
     if d.file.flags() & O_PATH != 0 {
         return Err(Errno::EBADF);
     }
-    let epoll = d
-        .file
-        .as_any()
-        .and_then(|v| v.downcast_ref::<EpollInstance>())
-        .ok_or(Errno::EINVAL)?;
     let target = c.files.descriptor(fd)?;
     if target.file.flags() & O_PATH != 0 {
         return Err(Errno::EBADF);
     }
-    let (events, data) = if op == 2 { (0, 0) } else { event(c)? };
+    let any = d.file.as_any();
+    let Some(epoll) = any.and_then(|v| v.downcast_ref::<EpollInstance>()) else {
+        target.file.readiness()?;
+        return Err(Errno::EINVAL);
+    };
     epoll.control(op, fd as u32, target.file, events, data)
 }
 

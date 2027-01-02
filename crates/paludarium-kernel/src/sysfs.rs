@@ -396,6 +396,7 @@ fn node_stat(node: Node, cpus: usize, started: i128) -> FileStat {
         mode,
         links,
         mtime_ns: started,
+        blocks: Some(0),
         ..FileStat::default()
     }
 }

@@ -2301,6 +2301,9 @@ pub(crate) fn stat(c: &Context<'_>, entry: Entry) -> FileStat {
     stat.inode = inode(entry);
     if stat.mode & 0o170_000 == 0o100_000 {
         stat.size = 0;
+    } else {
+        // `proc_sys_make_inode` sets none but an empty directory's.
+        stat.links = 1;
     }
     stat
 }

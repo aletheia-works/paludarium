@@ -23,6 +23,7 @@ pub(crate) fn stat(length: usize) -> FileStat {
         size: length as u64,
         mode: 0o100_444,
         links: 1,
+        blocks: Some(0),
         ..FileStat::default()
     }
 }
@@ -1604,6 +1605,7 @@ pub(crate) fn descriptors_stat() -> FileStat {
     FileStat {
         mode: 0o040_500,
         links: 2,
+        blocks: Some(0),
         ..FileStat::default()
     }
 }
@@ -1623,6 +1625,7 @@ pub(crate) fn link_stat(flags: u32) -> FileStat {
         mode,
         links: 1,
         size: 64,
+        blocks: Some(0),
         ..FileStat::default()
     }
 }
@@ -1632,6 +1635,7 @@ pub(crate) fn self_link_stat() -> FileStat {
     FileStat {
         mode: 0o120_777,
         links: 1,
+        blocks: Some(0),
         ..FileStat::default()
     }
 }
@@ -1647,6 +1651,7 @@ pub(crate) fn directory_stat() -> FileStat {
     FileStat {
         mode: 0o040_555,
         links: 2,
+        blocks: Some(0),
         ..FileStat::default()
     }
 }

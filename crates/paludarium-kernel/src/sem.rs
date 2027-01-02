@@ -762,15 +762,17 @@ fn semtimedop(
     let wake = {
         let mut table = sets.lock();
         let set = table.checked(id)?;
+        // Before the checks, so that an exit after a call they refused tells
+        // in `sem_otime` of adjustments that are all 0.
+        if let Some(list) = &undo {
+            list.join(&sets.0, set)?;
+        }
         if usize::from(max) >= set.semaphores.len() {
             return Err(EFBIG);
         }
         let access = if alters { 0o222 } else { 0o444 };
         if !set.perm.permitted(&c.process.credentials, access, owner) {
             return Err(Errno::EACCES);
-        }
-        if let Some(list) = &undo {
-            list.join(&sets.0, set)?;
         }
         let number = undo.as_ref().map(|list| list.number);
         match attempt(&mut set.semaphores, &mut set.undos, &ops, number, &pid) {

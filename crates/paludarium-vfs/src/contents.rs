@@ -500,6 +500,15 @@ impl Contents {
         }
         self.pages.range(first..=last).count() as u64
     }
+    /// Whether the page at `index` was written or `fallocate` allocated it
+    /// (`shmem_write_end` and `shmem_fallocate` mark its folio dirty, and
+    /// nothing writes it back), and not only taken in by a read fault.
+    pub(crate) fn dirty(&self, index: u64) -> bool {
+        matches!(
+            self.pages.get(&index),
+            Some(Page::Written(_) | Page::Allocated)
+        )
+    }
     /// The pages allocated, for `statfs`.
     pub(crate) fn pages(&self) -> u64 {
         self.pages.len() as u64

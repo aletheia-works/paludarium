@@ -6,6 +6,7 @@
 //! new modification time for itself.
 use crate::files::{Files, Generated};
 use paludarium_host::FileStat;
+use paludarium_vfs::Route;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -165,7 +166,7 @@ pub(crate) fn changed(files: &Files, path: &[u8], link: bool, stat: FileStat) ->
 /// is one of `/proc`'s that may have another mode than 0555, for a walk to
 /// search it: none while nothing was changed, and for one a proc file
 /// system with only the processes (`subset=pid`) does not have.
-pub(crate) fn directory(files: &Files, path: &[u8]) -> Option<FileStat> {
+pub(crate) fn directory(files: &Files, path: &Route) -> Option<FileStat> {
     if !files.proc_nodes.any.load(Ordering::Acquire) {
         return None;
     }
@@ -179,7 +180,7 @@ pub(crate) fn directory(files: &Files, path: &[u8]) -> Option<FileStat> {
     }
     let at = files
         .namespaced()
-        .generated_in(&files.root(), path, false)?;
+        .generated_in(&files.root_place(), path, false)?;
     let view = crate::proc_mounts::View::of(at.instance, at.kept.as_ref());
     crate::proc_mounts::viewing(view, || of(&at.file))
 }

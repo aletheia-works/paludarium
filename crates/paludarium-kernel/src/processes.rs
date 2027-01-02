@@ -4475,7 +4475,12 @@ impl Kernel {
             308 => self.setns(thread, mem, a),
             // prlimit64, getrlimit, setrlimit
             302 => self.prlimit(thread, mem, a[0], a[1], a[2], a[3]),
-            97 => self.prlimit(thread, mem, 0, a[0], 0, a[1]),
+            97 => match self.prlimit(thread, mem, 0, a[0], 0, a[1]) {
+                // Which writes it there whatever it is.
+                Ok(_) if a[1] == 0 => Err(Errno::EFAULT),
+                result => result,
+            },
+            160 if a[1] == 0 => Err(Errno::EFAULT),
             160 => self.prlimit(thread, mem, 0, a[0], a[1], 0),
             62 => self
                 .processes
@@ -8100,14 +8105,14 @@ impl HeldFile {
 /// `mnt_may_suid` of the mount the file at `path` is on: one that is
 /// `nosuid`, or whose superblock is of a user namespace the caller is not
 /// in, gives no set-ID bits and no file capabilities.
-fn may_suid(
+pub(crate) fn may_suid(
     files: &crate::files::Files,
     creds: &crate::credentials::Credentials,
     path: &Route,
 ) -> bool {
     !crate::files::mount_says(files, path, crate::files::ST_NOSUID)
         && crate::files::resolved(files, path)
-            .and_then(|at| files.namespaced().target(&at).ok())
+            .and_then(|at| files.namespaced().target_of(files.fs().mount_id(&at)))
             .is_none_or(|on| owner_holds(creds, &on))
 }
 /// Whether the caller is in the user namespace that owns the superblock of

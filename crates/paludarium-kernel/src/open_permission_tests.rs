@@ -413,11 +413,6 @@ fn a_slash_is_told_of_alike_by_every_way_of_an_open() {
                             e.open(name, 0o400 | flags)
                         };
                         rows += 1;
-                        // By a mount of `/proc` at another place other errors differ
-                        // too, as limitations.md says: none opens what is denied.
-                        if to.starts_with("/tmp/proc/") && (right != EACCES || got < 0) {
-                            continue;
-                        }
                         if got.min(0) != right {
                             let who = if user { "user" } else { "root" };
                             wrong

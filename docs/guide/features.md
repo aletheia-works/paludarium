@@ -4042,7 +4042,9 @@ kernel.
   directory there binds onto a directory (`/proc`, `/dev` or one below
   them): each path below the mount's place is the kernel's path below the
   directory, so it shows what the kernel generates there, `..` at the
-  mount's root leaves it, and a working directory there is the mount's
+  mount's root leaves it for the directory above the mount's place (from a
+  descriptor and with `openat2`'s flags too, where `RESOLVE_NO_XDEV` gives
+  `EXDEV`), and a working directory there is the mount's
   place, which `getcwd` names (a missing name is `ENOENT` to `chdir` too).
   A mount of a namespace's file (`/proc/<pid>/ns`, or a descriptor of one
   through `/proc/self/fd`) is nsfs's, as `ip netns` and `unshare` make them

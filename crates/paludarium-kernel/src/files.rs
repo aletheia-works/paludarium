@@ -16487,12 +16487,19 @@ fn resolve_scoped(
         match &part[..] {
             b"." => continue,
             b".." => {
+                // Where the bind mount it is on shows it: the process's root is
+                // told by that, and above the mount's own root it goes on there.
+                // A scoped walk does not come so far.
+                let place = bound.as_ref().filter(|_| !scoped).and_then(|at| {
+                    let (_, place) = at.place(&here)?;
+                    Some((split(&place), at.root.as_ref()?.place == place))
+                });
                 // Beneath a scoped walk's directory; at the process's root
                 // exactly, which a working directory outside it is not.
-                let at_root = if scoped {
-                    parts.len() <= root.len()
-                } else {
-                    parts == root || parts.is_empty()
+                let at_root = match &place {
+                    Some((place, _)) => *place == root,
+                    None if scoped => parts.len() <= root.len(),
+                    None => parts == root || parts.is_empty(),
                 };
                 if at_root {
                     if resolve & RESOLVE_BENEATH != 0 {
@@ -16505,6 +16512,15 @@ fn resolve_scoped(
                     if covered(&view, &here) {
                         parts = leave(&mut view, &here, &mut root)?;
                     }
+                    continue;
+                }
+                if let Some((place, true)) = place {
+                    if resolve & RESOLVE_NO_XDEV != 0 {
+                        return Err(EXDEV);
+                    }
+                    bound = None;
+                    parts = place;
+                    parts.pop();
                     continue;
                 }
                 let up = view.as_ref().map_or(Up::Within, |at| at.up(&here));

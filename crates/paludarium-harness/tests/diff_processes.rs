@@ -1392,6 +1392,9 @@ mod linux {
         open_emptypath_latest => ("open-emptypath", "open-emptypath-latest", latest),
         // Mounts, and becomes a user of its own.
         open_mode_3 => ("open-mode-3", "open-mode-3", root),
+        // A ".." out of a bind mount of a directory that the kernel makes. Mounts
+        // in a mount namespace of its own.
+        openat2_up => ("openat2-up", "openat2-up", root),
         // Mounts in mount namespaces of its own, which needs CAP_SYS_ADMIN.
         own_mount => ("own-mount", "own-mount", root),
         own_mount_calls => ("own-mount-calls", "own-mount-calls", root),

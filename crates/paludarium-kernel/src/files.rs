@@ -3818,6 +3818,11 @@ fn descriptor_directory(c: &Context<'_>, d: &Descriptor) -> Result<Route, Errno>
         }
     }
     let path = Route::from_root(d.file.guest_path_hint().unwrap_or_else(|| d.path.clone()));
+    // Below what covers it since, as a walk from the descriptor itself.
+    let held = || Some((d.file.mount_device()?, stat.inode));
+    if let Some(below) = opened_on(d).and_then(|on| covered(&c.files.fs(), on, &path, held)) {
+        return Ok(below);
+    }
     // The path still names the directory, or it was removed.
     let named = generated(&path)
         || c.files

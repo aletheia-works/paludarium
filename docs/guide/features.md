@@ -6613,7 +6613,8 @@ kernel.
   in a directory the kernel generates or in `/dev/mqueue`, and for a
   `link`'s new name anywhere once its old name is found. The calls that
   remove such a name or move it (`unlink`, `rmdir`, `rename`) ask the way
-  first too.
+  first too, and so does every call that looks one up, also where a bind
+  mount shows it at another place.
 
 - Slashes at the end of a path, or of the text of the symbolic link it ends
   at, ask for a directory, however many there are: a file there is

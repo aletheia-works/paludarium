@@ -3932,8 +3932,9 @@ fn lookup(
         }
         _ => p,
     };
-    let p = generated_dots(c, &p)?;
-    generated_directories_on_the_way(c, &p, true)?;
+    let p = generated_dots(c, &p)
+        .and_then(|p| generated_directories_on_the_way(c, &p, true).map(|()| p));
+    let p = searched_first(c, dir, &raw, p)?;
     let found = crate::permissions::search(c, &c.process.credentials, dir, &raw, follow)?;
     Ok((p, found))
 }
@@ -20090,7 +20091,7 @@ pub(crate) fn exec_program(
             Ok(Program::Path(path))
         };
     }
-    match followed(c, &path, true)? {
+    match searched_first(c, dir, raw, followed(c, &path, true))? {
         Some(target) => program_of(c, target),
         None => Ok(Program::Path(path)),
     }
@@ -20411,7 +20412,8 @@ fn parent_there(c: &Context<'_>, p: &Route) -> Result<(), Errno> {
     Ok(())
 }
 /// The old name of a `link` with a name in `/dev/mqueue` is there
-/// (`ENOENT`): a queue of `name`, or the file `old_raw` leads to.
+/// (`ENOENT`), once the way to it is searched (`EACCES`): a queue of `name`,
+/// or the file `old_raw` leads to.
 fn link_old_there(
     c: &Context<'_>,
     (old_dir, old_raw, follow): (u64, &[u8], bool),
@@ -20419,6 +20421,9 @@ fn link_old_there(
 ) -> Result<(), Errno> {
     match name {
         Some(name) => {
+            if way_closed(c, old_dir, old_raw) {
+                return Err(Errno::EACCES);
+            }
             if !crate::mqueue::mounted_there(c, name)? {
                 return Err(Errno::ENOENT);
             }

@@ -944,8 +944,9 @@ kernel.
   left back to their timeout (not a zero one), as Linux does, and `ppoll` and
   `pselect6` take a temporary signal mask, which a handler runs with.
   `select` fails with `EBADF` for a closed descriptor in its sets, and looks
-  at no more than 1024 descriptors (`FD_SETSIZE`), where Linux cuts `nfds` to
-  the size of its descriptor table.
+  at as many descriptors as the process's table has room for, which `FDSize`
+  in `/proc/<pid>/status` gives: 64, or the next power of two once a greater
+  number was used.
 
 - `fcntl`'s `F_GETFL` gives the status flags as Linux keeps them: the open
   flags less `O_CLOEXEC`, `O_CREAT`, `O_EXCL`, `O_NOCTTY` and `O_TRUNC`,

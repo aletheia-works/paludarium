@@ -490,12 +490,14 @@ fn clock_nanosleep_on_the_process_cpu_clock() {
         f.host.clock(paludarium_host::ClockId::Monotonic),
         Ok(1_000_000_000)
     );
-    // A relative sleep ends once the time is used, by the tick.
+    // A relative sleep ends once the time is used, by the tick, which is the
+    // host's: 1 ms at 1000 Hz, 4 ms at 250 Hz.
     timespec(&mut f, 0, 2_500_000);
     assert_eq!(f.ret(syscalls::nr::CLOCK_NANOSLEEP, &[2, 0, DATA, 0]), 0);
+    let tick = syscalls::scheduler_slice(&*f.host).tick;
     assert_eq!(
         f.host.clock(paludarium_host::ClockId::Monotonic),
-        Ok(1_003_000_000)
+        Ok(1_000_000_000 + 2_500_000_u64.next_multiple_of(tick))
     );
     // Bad requests.
     timespec(&mut f, -1, 0);
@@ -768,6 +770,37 @@ fn a_handler_starts_with_0_in_rax_and_its_frame_keeps_the_old_one() {
     assert_eq!((saved(second, 13), saved(second, 16)), (0, 0x400100));
     let first = saved(second, 15);
     assert_eq!((saved(first, 13), saved(first, 16)), (7, 0x400000));
+}
+/// A handler starts with the floating-point state of a new program, and its
+/// frame keeps the one it interrupted, which the return restores
+/// (`fpu__clear_user_states`, as the guest `handler-registers` finds).
+#[test]
+fn a_handler_starts_with_no_floating_point_state_of_what_it_interrupts() {
+    let mut f = signal_fixture();
+    let new = f.thread.cpu.clone();
+    f.thread.cpu.xmm = std::array::from_fn(|i| 0x11 << i);
+    f.thread.cpu.mxcsr = 0x5f80;
+    let was = f.thread.cpu.clone();
+    f.kernel.queue_signal(&mut f.thread, 10).unwrap();
+    assert_eq!(f.kernel.checkpoint(&mut f.thread, &f.mem), Next::Resume);
+    let cpu = &f.thread.cpu;
+    assert_eq!(cpu.rip, GuestAddr(0x400100));
+    assert_eq!((cpu.xmm, cpu.mxcsr), (new.xmm, new.mxcsr));
+    assert_eq!(cpu.x87, new.x87);
+    let frame = cpu.gpr[reg::RSP];
+    let state = f.mem.read_u64(GuestAddr(frame + 48 + 23 * 8)).unwrap();
+    for (i, xmm) in was.xmm.iter().enumerate() {
+        let kept = f.mem.read_u64(GuestAddr(state + 160 + 16 * i as u64));
+        assert_eq!(kept, Ok(*xmm as u64), "xmm{i}");
+    }
+    // What the handler sets of the time stamp counter is the thread's.
+    f.thread.cpu.tsc_faults = true;
+    f.thread.cpu.gpr[reg::RSP] += 8;
+    assert_eq!(f.call(nr::RT_SIGRETURN, &[]), Next::Resume);
+    let cpu = &f.thread.cpu;
+    assert_eq!((cpu.xmm, cpu.mxcsr), (was.xmm, was.mxcsr));
+    assert_eq!(cpu.x87, was.x87);
+    assert!(cpu.tsc_faults);
 }
 
 fn signal_fixture() -> Fixture {
@@ -1049,8 +1082,14 @@ fn bad_return_of(
             let r12 = f.mem.read_u64(GuestAddr(base + 48 + 32)).unwrap();
             let rax = f.mem.read_u64(GuestAddr(base + 48 + 104)).unwrap();
             match how {
-                // The floating-point state is the one the thread had.
-                Spoilt::State => assert_eq!((r12, rax, f.thread.cpu.xmm[0]), (0x1234, 0, 0xb)),
+                // The frame's floating-point state is the one the thread had,
+                // and the handler has none of it.
+                Spoilt::State => {
+                    let state = f.mem.read_u64(GuestAddr(base + 48 + 184)).unwrap();
+                    let kept = f.mem.read_u64(GuestAddr(state + 160)).unwrap();
+                    assert_eq!((r12, rax, kept), (0x1234, 0, 0xb));
+                    assert_eq!(f.thread.cpu.xmm[0], 0);
+                }
                 // Nor is any register of a frame whose address is refused.
                 Spoilt::Address | Spoilt::Both(_) | Spoilt::StateAt(_) | Spoilt::CodeAt(_) => {
                     assert_eq!((r12 == 0x1234, rax), (false, 0))
@@ -1198,6 +1237,72 @@ fn a_return_with_a_stack_above_user_space_restores_the_frame() {
                     assert_eq!(at, (GuestAddr(to), stack), "{what}");
                 }
             }
+        }
+    }
+}
+/// Where the frame of a handler cannot be written, the signal is a SIGSEGV from
+/// the kernel, which its handler takes on the alternate stack, with the action
+/// and the masks as the guest `unwritable-frame` shows them on Linux. It ends
+/// the process where that handler has no other stack, where the thread ignores
+/// or blocks SIGSEGV, and where the frame was of SIGSEGV's own handler.
+#[test]
+fn a_frame_that_cannot_be_written_is_a_sigsegv_for_its_handler() {
+    const ONSTACK: u64 = 0x0800_0000;
+    const RESETHAND: u64 = 0x8000_0000;
+    const HANDLER: u64 = 0x400400;
+    const BAD: u64 = 0xffff_ffff_ffff_f800;
+    const SEGV: u64 = 1 << 10;
+    const OTHER: u64 = 1 << 11;
+    const WAITED: u64 = 1 << 14;
+    let ends = Next::Exit(ExitStatus::Signaled(11));
+    for (number, segv, blocked, runs) in [
+        (12, (HANDLER, ONSTACK), 0, true),
+        (12, (HANDLER, ONSTACK), 1 << 14, true),
+        (12, (HANDLER, ONSTACK), SEGV, false),
+        (12, (HANDLER, 0), 0, false),
+        (12, (0, 0), 0, false),
+        (12, (1, 0), 0, false),
+        (11, (HANDLER, 0), 0, false),
+    ] {
+        for (flags, waits) in [(0, false), (RESETHAND, false), (0, true)] {
+            let what = format!("{number}, {segv:x?}, {blocked:#x}, {flags:#x}, {waits}");
+            let mut f = signal_fixture();
+            let action = |(handler, flags)| SignalAction {
+                handler,
+                flags,
+                restorer: 0x400200,
+                mask: 0,
+            };
+            f.thread.state.signal_actions.insert(12, action((0x400500, flags)));
+            f.thread.state.signal_actions.insert(11, action(segv));
+            f.thread.state.alt_stack.sp = DATA + 0x800;
+            f.thread.state.alt_stack.size = 0x800;
+            f.thread.state.alt_stack.flags = 0;
+            f.thread.state.signal_mask = blocked;
+            f.thread.state.wait_restore_mask = waits.then_some(OTHER | WAITED);
+            f.thread.cpu.gpr[reg::RSP] = BAD;
+            let rip = f.thread.cpu.rip.0;
+            f.kernel.queue_signal(&mut f.thread, number).unwrap();
+            let next = f.kernel.checkpoint(&mut f.thread, &f.mem);
+            if !runs {
+                assert_eq!(next, ends, "{what}");
+                continue;
+            }
+            assert_eq!(next, Next::Resume, "{what}");
+            let (state, cpu) = (&f.thread.state, &f.thread.cpu);
+            assert_eq!(cpu.rip, GuestAddr(HANDLER), "{what}");
+            assert_eq!(cpu.gpr[reg::RDI], 11, "{what}");
+            let base = cpu.gpr[reg::RSP];
+            assert!((DATA + 0x800..DATA + 0x1000).contains(&base), "{what}");
+            let word = |at: u64| f.mem.read_u64(GuestAddr(base + at)).unwrap();
+            assert_eq!((word(48 + 120), word(48 + 128)), (BAD, rip), "{what}");
+            assert_eq!(word(312 + 8) as u32, 0x80, "{what}");
+            let kept = if waits { OTHER | WAITED } else { blocked };
+            assert_eq!(word(8 + 296), kept, "{what}");
+            assert_eq!(state.signal_mask, blocked | SEGV, "{what}");
+            assert_eq!(state.wait_restore_mask, None, "{what}");
+            let reset = state.signal_actions[&12].handler == 0;
+            assert_eq!(reset, flags == RESETHAND, "{what}");
         }
     }
 }
@@ -1653,6 +1758,143 @@ fn signal_changed_rep_return_discards_continuation() {
     f.call(nr::RT_SIGRETURN, &[]);
     assert!(f.thread.cpu.repeat_continuation.is_none());
 }
+/// The rows of the guest `alternate-stack` for the system call: each mode,
+/// where the stack pointer is on it, and the order of its checks.
+#[test]
+fn sigaltstack_takes_and_shows_a_stack_as_linux_does() {
+    const DISARM: u64 = 1 << 31;
+    let (new, old) = (DATA + 0x300, DATA + 0x340);
+    let mut f = signal_fixture();
+    let set = |f: &mut Fixture, sp: u64, stack: [u64; 3], to: u64| {
+        for (i, word) in stack.iter().enumerate() {
+            f.mem.write_u64(GuestAddr(new + 8 * i as u64), *word).unwrap();
+        }
+        f.thread.cpu.gpr[reg::RSP] = sp;
+        f.ret(nr::SIGALTSTACK, &[new, to])
+    };
+    let show = |f: &mut Fixture, sp: u64| {
+        f.thread.cpu.gpr[reg::RSP] = sp;
+        assert_eq!(f.ret(nr::SIGALTSTACK, &[0, old]), 0);
+        [0, 8, 16].map(|at| f.mem.read_u64(GuestAddr(old + at)).unwrap())
+    };
+    let far = 0x10_0000;
+    for (given, shown) in [
+        ([0x7000, 0, 8192], [0x7000, 0, 8192]),
+        ([0x7000, 1, 8192], [0x7000, 0, 8192]),
+        ([0x7000, 2, 8192], [0, 2, 0]),
+        ([0x7000, 2 | DISARM, 8192], [0, 2 | DISARM, 0]),
+        ([0x7000, 1 | DISARM, 8192], [0x7000, DISARM, 8192]),
+        ([1 << 63, 0, 8192], [1 << 63, 0, 8192]),
+        ([0u64.wrapping_sub(4096), 0, 8192], [0u64.wrapping_sub(4096), 0, 8192]),
+    ] {
+        assert_eq!(set(&mut f, far, given, 0), 0, "{given:x?}");
+        assert_eq!(show(&mut f, far), shown, "{given:x?}");
+    }
+    assert_eq!(set(&mut f, far, [0x7000, 3, 1], 0), errno(Errno::EINVAL));
+    assert_eq!(set(&mut f, far, [0x7000, 0, 2047], 0), errno(Errno::ENOMEM));
+    // The new one stays where the old one cannot be written.
+    assert_eq!(set(&mut f, far, [0x7000, 0, 8192], 8), errno(Errno::EFAULT));
+    for (sp, on) in [(0x6ff8, 0), (0x7000, 0), (0x7008, 1), (0x9000, 1), (0x9008, 0)] {
+        assert_eq!(show(&mut f, sp), [0x7000, on, 8192], "{sp:#x}");
+    }
+    // Of a new one, its address is asked first, then whether it runs on the
+    // old one, then what the new one is.
+    f.thread.cpu.gpr[reg::RSP] = 0x9000;
+    assert_eq!(f.ret(nr::SIGALTSTACK, &[8, 0]), errno(Errno::EFAULT));
+    assert_eq!(set(&mut f, 0x9000, [0x7000, 7, 1], 0), errno(Errno::EPERM));
+    // It is never on one that disarms.
+    assert_eq!(set(&mut f, 0x7000, [0x7000, DISARM, 8192], 0), 0);
+    assert_eq!(show(&mut f, 0x8000), [0x7000, DISARM, 8192]);
+    assert_eq!(set(&mut f, 0x8000, [0x7000, 0, 8192], 0), 0);
+}
+/// The rows of the guest `alternate-stack` for a frame that its handler
+/// changed: the return takes the stack where `sigaltstack` would, and is
+/// done either way.
+#[test]
+fn a_return_takes_the_alternate_stack_that_sigaltstack_would() {
+    const DISARM: u32 = 1 << 31;
+    let stack = |sp, flags, size| AltStack { sp, flags, size };
+    let (one, two) = (stack(DATA, 0, 0x1000), stack(DATA + 0x4000, 0, 0x1000));
+    for (from, onstack, given, left) in [
+        (one, false, two, two),
+        // The handler runs on it as it returns.
+        (one, true, two, one),
+        (AltStack::default(), true, two, two),
+        (stack(DATA, DISARM, 0x1000), true, two, two),
+        (one, false, stack(DATA, 2, 0x1000), AltStack::default()),
+        (one, false, stack(DATA + 0x4000, 0, 1000), one),
+        (one, false, stack(DATA + 0x4000, 4, 0x1000), one),
+        (one, false, stack(1 << 63, 0, 0x1000), stack(1 << 63, 0, 0x1000)),
+    ] {
+        for spoilt in [false, true] {
+            let what = format!("{from:x?}, {onstack}, {given:x?}, {spoilt}");
+            let mut f = signal_fixture();
+            f.thread.state.alt_stack = from;
+            let flags = if onstack { signals::SA_ONSTACK } else { 0 };
+            f.thread.state.signal_actions.get_mut(&10).unwrap().flags = flags;
+            f.kernel.queue_signal(&mut f.thread, 10).unwrap();
+            assert_eq!(f.kernel.checkpoint(&mut f.thread, &f.mem), Next::Resume);
+            let base = f.thread.cpu.gpr[reg::RSP];
+            // The frame says what the stack was given as, and no more.
+            let said = [24, 32, 40].map(|at| f.mem.read_u64(GuestAddr(base + at)).unwrap());
+            assert_eq!(said, [from.sp, from.flags.into(), from.size], "{what}");
+            for (at, word) in [(24, given.sp), (32, given.flags.into()), (40, given.size)] {
+                f.mem.write_u64(GuestAddr(base + at), word).unwrap();
+            }
+            if spoilt {
+                f.mem.write_u64(GuestAddr(base + 48 + 184), 8).unwrap();
+            }
+            f.thread.cpu.gpr[reg::RSP] = base + 8;
+            let next = f.call(nr::RT_SIGRETURN, &[]);
+            assert_eq!(f.thread.state.alt_stack, left, "{what}");
+            if !spoilt {
+                assert_eq!(next, Next::Resume, "{what}");
+                assert_eq!(f.thread.cpu.rip, GuestAddr(0x400000), "{what}");
+            }
+        }
+    }
+}
+/// The rows of the guest `alternate-stack` for a signal with the stack
+/// pointer on the alternate stack, or not: where the frame is, or that the
+/// process ends as it would leave the stack.
+#[test]
+fn a_frame_that_would_leave_the_alternate_stack_ends_the_process() {
+    const DISARM: u32 = 1 << 31;
+    let (low, size) = (DATA + 0x1000, 0x1000);
+    for (flags, at, onstack, stays) in [
+        (0, 0x800, false, true),
+        (0, 0x800, true, true),
+        (0, 0x100, false, false),
+        (0, 0x100, true, false),
+        // Below the red zone it is off the stack, and starts at its top.
+        (0, 0x80, false, false),
+        (0, 0x80, true, true),
+        // Not on it.
+        (0, 0, false, true),
+        (DISARM, 0x100, false, true),
+        (DISARM, 0x100, true, true),
+    ] {
+        let what = format!("{flags:#x}, {at:#x}, {onstack}");
+        let mut f = signal_fixture();
+        f.thread.state.alt_stack = AltStack { sp: low, flags, size };
+        f.thread.state.signal_actions.get_mut(&10).unwrap().flags =
+            if onstack { signals::SA_ONSTACK } else { 0 };
+        f.thread.cpu.gpr[reg::RSP] = low + at;
+        f.kernel.queue_signal(&mut f.thread, 10).unwrap();
+        let next = f.kernel.checkpoint(&mut f.thread, &f.mem);
+        if !stays {
+            assert_eq!(next, Next::Exit(ExitStatus::Signaled(11)), "{what}");
+            continue;
+        }
+        assert_eq!(next, Next::Resume, "{what}");
+        let base = f.thread.cpu.gpr[reg::RSP];
+        let top = onstack && (at <= 0x80 || flags != 0);
+        assert_eq!(base > low + at, top, "{what}");
+        // Any handler's start takes one that disarms away.
+        let left = f.thread.state.alt_stack.size;
+        assert_eq!(left, if flags == 0 { size } else { 0 }, "{what}");
+    }
+}
 #[test]
 fn signal_nested_altstack_frames_do_not_overlap() {
     let mut f = signal_fixture();
@@ -1679,6 +1921,55 @@ fn signal_nested_altstack_frames_do_not_overlap() {
     f.call(nr::RT_SIGRETURN, &[]);
     assert_eq!(f.thread.cpu.gpr[reg::RSP], DATA + 8192);
 }
+/// The rows of the guest `last-fault`: a handler's frame says of exceptions
+/// what the last one of the thread's own code was, whatever its signal is of.
+#[test]
+fn a_handler_s_frame_shows_the_thread_s_last_exception() {
+    let mut f = signal_fixture();
+    let action = f.thread.state.signal_actions[&10];
+    for number in [4, 11] {
+        f.thread.state.signal_actions.insert(number, action);
+    }
+    f.thread.state.signal_actions.get_mut(&10).unwrap().flags = signals::SA_NODEFER;
+    let rip = GuestAddr(0x400000);
+    let page = |addr: u64, write| ExitReason::PageFault {
+        rip,
+        addr: GuestAddr(addr),
+        write,
+        fetch: false,
+        mapped: false,
+        present: false,
+    };
+    let opcode = ExitReason::InvalidOpcode {
+        rip,
+        bytes: paludarium_types::InstructionBytes::new(&[]),
+    };
+    for (fault, shown) in [
+        (None, [0, 0, 0]),
+        (Some(page(0x10, true)), [6, 14, 0x10]),
+        (Some(page(0x20, false)), [4, 14, 0x20]),
+        // Of a fault that is no page's, cr2 is the last page fault's.
+        (Some(opcode), [0, 6, 0x20]),
+        (Some(ExitReason::GeneralProtection { rip }), [0, 13, 0x20]),
+    ] {
+        let mut signals = vec![10];
+        signals.splice(0..0, fault.is_some().then_some(0));
+        for signal in signals {
+            f.thread.cpu.gpr[reg::RSP] = DATA + 0x2000;
+            f.thread.state.signal_mask = 0;
+            let next = if signal == 0 {
+                f.kernel.handle(&mut f.thread, &f.mem, fault.unwrap())
+            } else {
+                f.kernel.queue_signal(&mut f.thread, signal).unwrap();
+                f.kernel.checkpoint(&mut f.thread, &f.mem)
+            };
+            assert_eq!(next, Next::Resume);
+            let base = f.thread.cpu.gpr[reg::RSP];
+            let said = [152, 160, 176].map(|at| f.mem.read_u64(GuestAddr(base + 48 + at)).unwrap());
+            assert_eq!(said, shown, "{fault:?}, {signal}");
+        }
+    }
+}
 #[test]
 fn default_stop_is_not_process_termination() {
     for number in [19, 20] {
@@ -1695,6 +1986,31 @@ fn default_stop_is_not_process_termination() {
         f.kernel.queue_signal(&mut f.thread, 18).unwrap();
         assert_eq!(f.kernel.checkpoint(&mut f.thread, &f.mem), Next::Resume);
         assert_eq!(f.thread.cpu, before);
+    }
+}
+/// The rows of the guest `fetch-refused`: a fetch from memory that may be
+/// read but not run brings the page in, and is refused as a page that is
+/// there; from memory that may not be read either, as one that is not.
+#[test]
+fn a_fetch_that_is_refused_brings_its_page_in_first() {
+    let mut f = signal_fixture();
+    let action = f.thread.state.signal_actions[&10];
+    f.thread.state.signal_actions.insert(11, action);
+    for (prot, error, there) in [(1, 0x15, true), (0, 0x14, false)] {
+        let page = f.ret(nr::MMAP, &[0, 4096, prot, 0x22, u64::MAX, 0]);
+        for again in [false, true] {
+            f.thread.cpu.gpr[reg::RSP] = DATA + 0x2000;
+            f.thread.state.signal_mask = 0;
+            let mut cpu = f.thread.cpu.clone();
+            cpu.rip = GuestAddr(page);
+            let fault = paludarium_cpu::run(&mut cpu, &f.mem, 1);
+            let was = matches!(fault, ExitReason::PageFault { present: true, .. });
+            assert_eq!(was, there && again, "{prot}");
+            assert_eq!(f.kernel.handle(&mut f.thread, &f.mem, fault), Next::Resume);
+            let base = f.thread.cpu.gpr[reg::RSP];
+            let said = f.mem.read_u64(GuestAddr(base + 48 + 152)).unwrap();
+            assert_eq!(said, error, "{prot} {again}");
+        }
     }
 }
 #[test]

@@ -160,7 +160,7 @@ impl Route {
     }
     /// The mount the walk starts on and its directory there, if not at the
     /// root.
-    fn start(&self) -> Option<(&HeldMount, &[u8])> {
+    pub(crate) fn start(&self) -> Option<(&HeldMount, &[u8])> {
         match &self.start {
             Start::Root => None,
             Start::Mount { mount, length } => Some((mount, &self.path[..*length])),

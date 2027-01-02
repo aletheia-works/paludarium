@@ -2642,6 +2642,25 @@ mod limit_permissions {
         );
         assert_eq!(set_limit(&mut k, &mut t, &m, 0, [1024, 8192]), 0);
     }
+    /// Whose thread it is comes before what the mask holds
+    /// (`argument-order.c`).
+    #[test]
+    fn an_affinity_is_its_owner_s_to_change() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        let (parent, child) = (u64::from(t.tid), u64::from(ct.tid));
+        become_user(&mut c, &mut ct, &cm, 2000);
+        let (eperm, einval) = (Errno::EPERM, Errno::EINVAL);
+        for (mask, own) in [(1, 0), (0, einval.to_syscall_return())] {
+            cm.write_u64(GuestAddr(DATA), mask).unwrap();
+            m.write_u64(GuestAddr(DATA), mask).unwrap();
+            let mut set = |pid| syscall(&mut c, &mut ct, &cm, 203, [pid, 8, DATA, 0, 0, 0]);
+            assert_eq!([0, child].map(&mut set), [own; 2]);
+            assert_eq!(set(parent), eperm.to_syscall_return());
+            let by_root = syscall(&mut k, &mut t, &m, 203, [child, 8, DATA, 0, 0, 0]);
+            assert_eq!(by_root, own);
+        }
+    }
     #[test]
     fn another_process_limits_need_its_ids_before_anything_else() {
         let (mut k, mut t, m) = setup();
@@ -13624,6 +13643,30 @@ mod sem {
         assert_ne!(child, 1);
     }
 
+    /// A call with `SEM_UNDO` that a set refuses leaves the process its
+    /// adjustments there, whose end writes the set's time
+    /// (`semaphore-undo-refused.c`).
+    #[test]
+    fn a_refused_undo_leaves_adjustments() {
+        let (mut k, mut t, m) = setup();
+        for (number, change, error) in [(9, 1, 27), (0, -3, 11), (0, 32767, 34)] {
+            for flag in [0, SEM_UNDO] {
+                let id = semget(&mut k, &mut t, &m, 0, 1, 0o600);
+                assert_eq!(semctl(&mut k, &mut t, &m, id, 0, SETVAL, 1), 0);
+                let time = |k: &mut Kernel, t: &mut Thread| {
+                    assert_eq!(semctl(k, t, &m, id, 0, IPC_STAT, DS), 0);
+                    m.read_u64(GuestAddr(DS + 48)).unwrap()
+                };
+                assert_eq!(time(&mut k, &mut t), 0);
+                let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+                let ops = [(number, change, flag | IPC_NOWAIT)];
+                assert_eq!(semop(&mut c, &mut ct, &cm, id, &ops), e(error));
+                finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+                let wrote = time(&mut k, &mut t) != 0;
+                assert_eq!(wrote, flag != 0, "{number} {change} {flag}");
+            }
+        }
+    }
     #[test]
     fn undo_lists_are_applied_by_the_last_thread_that_shares_them() {
         let (mut k, mut t, m) = setup();

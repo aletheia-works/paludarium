@@ -759,6 +759,13 @@ pub trait FileHandle: Send + Sync {
     fn cached_pages(&self, _first: u64, _last: u64) -> u64 {
         0
     }
+    /// Whether the page of index `index` of a file whose pages are kept here
+    /// holds more than the zeros a read of a hole brought in: one that was
+    /// written, or that `fallocate` allocated. No write-back cleans such a
+    /// page of a tmpfs (`folio_mark_dirty`).
+    fn dirty_page(&self, _index: u64) -> bool {
+        false
+    }
     /// Whether the file is shmem's (Linux's `vma_is_shmem` for a mapping
     /// of it), with its pages kept here, as [`Self::cached_pages`] counts
     /// them: a memfd, or a file of a tmpfs a guest mounted or of

@@ -290,12 +290,14 @@ impl Locks {
         }
     }
     /// The first lock of another owner that `kind` on `start..=end` would
-    /// conflict with, as `posix_test_lock` finds it.
+    /// conflict with, as `posix_test_lock` finds it; or with `None` (an OFD
+    /// `F_UNLCK`) the owner's own first lock there
+    /// (`posix_test_locks_conflict`).
     pub(crate) fn conflict(
         &self,
         key: Key,
         owner: &Owner,
-        kind: Kind,
+        kind: Option<Kind>,
         start: u64,
         end: u64,
     ) -> Option<Lock> {
@@ -303,7 +305,14 @@ impl Locks {
         let list = records.get_mut(&key)?;
         list.retain(|l| l.live());
         list.iter()
-            .find(|l| !l.owner.same(owner) && l.overlaps(start, end) && kind.conflicts(l.kind))
+            .find(|l| {
+                let own = l.owner.same(owner);
+                let meets = match kind {
+                    Some(kind) => !own && kind.conflicts(l.kind),
+                    None => own,
+                };
+                meets && l.overlaps(start, end)
+            })
             .cloned()
     }
     /// Sets `kind` on `start..=end`, or with `None` unlocks it, for `owner`,
@@ -743,7 +752,7 @@ fn range(d: &Descriptor, whence: i16, start: i64, len: i64) -> Result<(u64, u64)
         2 => d.file.stat()?.size as i64,
         _ => return Err(Errno::EINVAL),
     };
-    let start = base.checked_add(start).ok_or(Errno::EINVAL)?;
+    let start = base.checked_add(start).ok_or(Errno::EOVERFLOW)?;
     if start < 0 {
         return Err(Errno::EINVAL);
     }
@@ -802,9 +811,14 @@ pub(crate) fn fcntl(
     let processes = Arc::clone(c.processes);
     let locks = processes.locks();
     if command == 5 || command == 36 {
-        // fcntl_getlk: the type, the range, then an OFD lock's l_pid.
-        let kind = kind(l_type)?.ok_or(Errno::EINVAL)?;
+        // fcntl_getlk: the type, which for an OFD lock may be F_UNLCK, to
+        // ask for its own, and is looked at after the range; then an OFD
+        // lock's l_pid.
+        if !ofd && !matches!(l_type, F_RDLCK | F_WRLCK) {
+            return Err(Errno::EINVAL);
+        }
         let (start, end) = range(d, whence, l_start, l_len)?;
+        let kind = kind(l_type)?;
         if ofd && l_pid != 0 {
             return Err(Errno::EINVAL);
         }
@@ -889,7 +903,7 @@ mod tests {
         let locks = Locks::default();
         let a = Owner::Files(1);
         assert!(locks.set(KEY, &a, Some(Kind::Write), 0, 9, None).is_ok());
-        assert!(locks.conflict(KEY, &a, Kind::Write, 0, 9).is_none());
+        assert!(locks.conflict(KEY, &a, Some(Kind::Write), 0, 9).is_none());
         assert!(locks.set(KEY, &a, Some(Kind::Read), 3, 4, None).is_ok());
         assert_eq!(
             ranges(&locks),
@@ -907,7 +921,7 @@ mod tests {
             locks.set(KEY, &b, Some(Kind::Write), 9, 9, None),
             Err(Refused::Conflict)
         ));
-        let blocker = locks.conflict(KEY, &b, Kind::Write, 9, 9).unwrap();
+        let blocker = locks.conflict(KEY, &b, Some(Kind::Write), 9, 9).unwrap();
         assert!(blocker.owner.same(&a));
         assert!(locks.set(KEY, &b, Some(Kind::Write), 10, 14, None).is_ok());
     }
@@ -993,7 +1007,7 @@ mod tests {
         locks.set(KEY, &b, Some(Kind::Write), 50, 59, None).unwrap();
         locks.set(KEY, &a, Some(Kind::Write), 0, 9, None).unwrap();
         locks.set(KEY, &b, Some(Kind::Write), 20, 29, None).unwrap();
-        let first = locks.conflict(KEY, &c, Kind::Read, 0, 99).unwrap();
+        let first = locks.conflict(KEY, &c, Some(Kind::Read), 0, 99).unwrap();
         assert_eq!((first.start, first.end), (20, 29));
     }
 
@@ -1039,16 +1053,24 @@ mod tests {
             .set(KEY, &owner, Some(Kind::Write), 0, 0, None)
             .unwrap();
         let other = Owner::Files(7);
-        assert!(locks.conflict(KEY, &other, Kind::Read, 0, 0).is_some());
+        assert!(
+            locks
+                .conflict(KEY, &other, Some(Kind::Read), 0, 0)
+                .is_some()
+        );
         assert_eq!(
             locks
-                .conflict(KEY, &other, Kind::Read, 0, 0)
+                .conflict(KEY, &other, Some(Kind::Read), 0, 0)
                 .unwrap()
                 .pid(&crate::namespaces::Namespaces::default().pid),
             -1
         );
         drop(file);
-        assert!(locks.conflict(KEY, &other, Kind::Read, 0, 0).is_none());
+        assert!(
+            locks
+                .conflict(KEY, &other, Some(Kind::Read), 0, 0)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1058,7 +1080,7 @@ mod tests {
         locks.set(KEY, &a, Some(Kind::Read), 0, 0, None).unwrap();
         locks.set(KEY, &b, Some(Kind::Read), 0, 0, None).unwrap();
         locks.release(KEY, &a);
-        assert!(locks.conflict(KEY, &a, Kind::Write, 0, 0).is_some());
+        assert!(locks.conflict(KEY, &a, Some(Kind::Write), 0, 0).is_some());
         locks.release_table(2);
         assert!(locks.records().is_empty());
     }

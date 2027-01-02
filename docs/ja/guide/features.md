@@ -40,7 +40,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   セグメントにベースはありません。`arch_prctl` の `ARCH_SET_FS` と `ARCH_SET_GS`、
   `PTRACE_ARCH_PRCTL`、`CLONE_SETTLS` は、ベースを設定したセグメントのセレクタを null に
   します。`arch_prctl` と `CLONE_SETTLS` を付けた `clone` は `TASK_SIZE_MAX`（ビット 47 の
-  1 ページ下）より下のベースを受け付け、ほかは `EPERM` で断ります。システムコールは `%cs` と `%ss` を `__USER_CS` と `__USER_DS` に戻します。
+  1 ページ下）より下のベースを受け付け、ほかは `EPERM` で断ります。`clone` がそれを調べるのは、上限と新しい名前空間のあとです。スタックはどこでもかまいません。システムコールは `%cs` と `%ss` を `__USER_CS` と `__USER_DS` に戻します。
   シグナルのフレームはタスクの `%ss` を示し、ハンドラはそれがまだ読み込める間はその上で
   動きます（`force_valid_ss`）。`rt_sigreturn` はそれを戻し、もう読み込めないものへ戻ると、
   Linux の `iret` と同じくそこでフォールトします。fork はセレクタを保ち、exec は Linux と
@@ -121,10 +121,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 | 管理 | `reboot`、`swapon`／`swapoff`、`init_module`／`finit_module`／`delete_module`、`kexec_load`／`kexec_file_load`、`quotactl`／`quotactl_fd` |
 | seccomp | `seccomp`（下に書きます） |
 | BPF | `bpf`、マップと、検証器つきのソケットフィルターの `BPF_PROG_LOAD`。インタープリタで動き、AF_UNIX、UDP、TCP のソケットにアタッチするか、`BPF_PROG_TEST_RUN` で走らせます（下を参照） |
-| 入出力 | `poll`、`ppoll`、`select`、`pselect6`、`vhangup`、`ioctl`（`TCGETS`、`TIOCGWINSZ`、`FIOCLEX`、`FIONCLEX`、`FIONBIO`、`FIOASYNC`、`FIOQSIZE`、`FIGETBSZ`、ソケットの `FIOSETOWN`・`SIOCSPGRP`・`FIOGETOWN`・`SIOCGPGRP`、`SIOCATMARK`、`FIONREAD`/`SIOCINQ`、`SIOCOUTQ`、ループバックと veth の端の `SIOCGIFFLAGS`・`SIOCSIFFLAGS`・`SIOCGIFINDEX`・`SIOCGIFNAME`、`INOTIFY_IOC_SETNEXTWD`、seccomp のリスナーの `SECCOMP_IOCTL_NOTIF_*`（後述の seccomp を見てください）、`FS_IOC_GETFLAGS`、`FS_IOC_SETFLAGS`、`FS_IOC_FSGETXATTR`、`FS_IOC_FSSETXATTR`、後述の疑似端末のリクエスト） |
+| 入出力 | `poll`、`ppoll`、`select`、`pselect6`、`vhangup`、`ioctl`（`TCGETS`、`TIOCGWINSZ`、`FIOCLEX`、`FIONCLEX`、`FIONBIO`、`FIOASYNC`、`FIOQSIZE`、`FIGETBSZ`、ソケットの `FIOSETOWN`・`SIOCSPGRP`・`FIOGETOWN`・`SIOCGPGRP`、`SIOCATMARK`、`FIONREAD`/`SIOCINQ`、`SIOCOUTQ`、ループバックと veth の端の `SIOCGIFFLAGS`・`SIOCSIFFLAGS`・`SIOCGIFINDEX`・`SIOCGIFNAME`・`SIOCGIFMTU`・`SIOCGIFHWADDR`・`SIOCGIFTXQLEN`・`SIOCGIFMETRIC`・`SIOCGIFMAP`、その IPv4 アドレスの `SIOCGIFADDR`・`SIOCGIFNETMASK`・`SIOCGIFBRDADDR`・`SIOCGIFDSTADDR`・`SIOCGIFCONF`、`INOTIFY_IOC_SETNEXTWD`、seccomp のリスナーの `SECCOMP_IOCTL_NOTIF_*`（後述の seccomp を見てください）、`FS_IOC_GETFLAGS`、`FS_IOC_SETFLAGS`、`FS_IOC_FSGETXATTR`、`FS_IOC_FSSETXATTR`、後述の疑似端末のリクエスト） |
 | イベント | `eventfd`／`eventfd2`、`timerfd_create`／`timerfd_settime`／`timerfd_gettime`、`signalfd`／`signalfd4`、`inotify_init`／`inotify_init1`、`inotify_add_watch`、`inotify_rm_watch`、`fanotify_init`、`fanotify_mark`、`epoll_create`／`epoll_create1`、`epoll_ctl`、`epoll_wait`、`epoll_pwait`、`epoll_pwait2`、`io_uring_setup`、`io_uring_enter`、`io_uring_register`（下を参照） |
 | 非同期 I/O | `io_setup`、`io_destroy`、`io_submit`、`io_cancel`、`io_getevents`、`io_pgetevents`（下を参照） |
-| ソケット | `socket`（AF_UNIX のストリーム、パケット、データグラムのソケット。[ネットワーク](#network)があるか新しいネットワーク名前空間の中なら `AF_INET`、`AF_INET6`、`AF_NETLINK`（`NETLINK_ROUTE`、`NETLINK_SOCK_DIAG`、`NETLINK_GENERIC`）、`AF_MCTP` のデータグラム、なければ `EAFNOSUPPORT`）、`connect`、`getsockname`、`getpeername`、`bind`、`listen`、`accept`、`accept4`（AF_UNIX のストリームとパケットのソケット、ゲスト自身の[ループバック](#loopback-servers)の上の TCP）、`socketpair`（AF_UNIX、`SOCK_STREAM`、`SOCK_SEQPACKET`、`SOCK_DGRAM`。`SOCK_RAW` もデータグラムを作ります。ほかのファミリーのソケットは `EOPNOTSUPP`）、`sendto`、`recvfrom`、`sendmsg` と `recvmsg`（`SCM_RIGHTS` でのディスクリプタ、`SCM_CREDENTIALS` での資格情報、`SCM_PIDFD` での送り手の pidfd、`SCM_PIDFD_THREAD` での送り手のスレッドの pidfd の受け渡し）、`sendmmsg` と `recvmmsg`、`setsockopt` と `getsockopt`（`SOL_SOCKET`）、`shutdown` |
+| ソケット | `socket`（AF_UNIX のストリーム、パケット、データグラムのソケット。[ネットワーク](#network)があるか新しいネットワーク名前空間の中なら `AF_INET`、`AF_INET6`、`AF_NETLINK`（`NETLINK_ROUTE`、`NETLINK_USERSOCK`、`NETLINK_SOCK_DIAG`、`NETLINK_GENERIC`）、`AF_MCTP` のデータグラム、なければ `EAFNOSUPPORT`）、`connect`、`getsockname`、`getpeername`、`bind`、`listen`、`accept`、`accept4`（AF_UNIX のストリームとパケットのソケット、ゲスト自身の[ループバック](#loopback-servers)の上の TCP）、`socketpair`（AF_UNIX、`SOCK_STREAM`、`SOCK_SEQPACKET`、`SOCK_DGRAM`。`SOCK_RAW` もデータグラムを作ります。ほかのファミリーのソケットは `EOPNOTSUPP`）、`sendto`、`recvfrom`、`sendmsg` と `recvmsg`（`SCM_RIGHTS` でのディスクリプタ、`SCM_CREDENTIALS` での資格情報、`SCM_PIDFD` での送り手の pidfd、`SCM_PIDFD_THREAD` での送り手のスレッドの pidfd の受け渡し）、`sendmmsg` と `recvmmsg`、`setsockopt` と `getsockopt`（`SOL_SOCKET`）、`shutdown` |
 | 乱数 | `getrandom` |
 
 - `readv`・`writev` とその位置指定版、`vmsplice`、`sendmsg`、`recvmsg` の `struct iovec` の配列は、
@@ -565,9 +565,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   0 で、ディレクトリに項目はなく、`/proc/self/fd` のリンクは
   `<ディレクトリ>/#<inode> (deleted)` と読めます。`linkat` は、`AT_EMPTY_PATH` か、
   `AT_SYMLINK_FOLLOW` でそのリンクを通して名前を付けます。`O_EXCL` で作ったものと、付けた名前を
-  また消したものは `ENOENT` です。`linkat` は、名前を付ける前に、新しい
-  ディレクトリにそのファイルを作る Landlock の権利、そのディレクトリの許可、ファイル自身の
-  フラグを、この順に確かめます。
+  また消したものは `ENOENT` です。`linkat` は、名前を付ける前に、
+  ファイルを作ったディレクトリから新しいディレクトリへのリンクを Landlock が許すか、その
+  ディレクトリの許可、ファイル自身のフラグを、この順に確かめます。
   `AT_EMPTY_PATH` では、今のスレッドと違う資格情報で開いた
   ディスクリプタ（`fork` の前の親や、資格情報を変える前のスレッドが開いたもの）は、
   `CAP_DAC_READ_SEARCH` がなければ `ENOENT` です。Linux が開いたファイルの資格情報と
@@ -744,7 +744,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   なっているかもしれないワードに印を付けることはありません。
 
 - `futex`・`epoll`・`eventfd` は paludarium の中で実装していて、ホストの同じ機能には
-  頼りません。そのため、macOS・Windows・WebAssembly でも同じように動きます。
+  頼りません。そのため、macOS・Windows・WebAssembly でも同じように動きます。eventfd への書き込みは
+  8 バイトだけを受け付け、`writev` の各部分は、リングからのものも含めて、それぞれ 1 回の書き込みです。eventfd への
+  `sendfile`、`splice`、aio と、`RWF_HIPRI` 以外のフラグを付けた `pwritev2` は、単純な `write` しか
+  持たないファイルと同じく断ります。
 
 - [ネットワーク](#network)がなければ、新しいネットワーク名前空間の外では、`socket()` は `AF_INET`、`AF_INET6`、`AF_NETLINK`、`AF_MCTP` に
   `EAFNOSUPPORT` を返します。
@@ -1473,6 +1476,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `mlockall` の未知のフラグは `EINVAL` です。スワップアウトは起きないので、ほかに
   何もしなくてもメモリはそのまま残ります。
 
+- 読めても実行できないメモリを実行しようとすると、Linux がそのフォールトを読み込みとして扱うのと
+  同じく、先にページを載せます。`SIGSEGV` は載っているページのもの（`err` は 0x15）になり、
+  ファイルの終わりより後ろなら `SIGBUS` です。
+
 - `madvise`：`MADV_DONTNEED` を受けたプライベートなページは空になり、エントリーも
   なくなります。無名のページはそのあと 0 として読め、ファイルのマッピングのページは、
   Linux がファイルから読み込み直すのと同じく、次のアクセスでそのときのファイルの中身を
@@ -1522,7 +1529,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ほかの指定と同じく、VMA を順に処理します。`MADV_GUARD_INSTALL` は、Linux の
   ガード PTE マーカーと同じように、範囲のページをガードページにします。ページの
   内容はなくなり（ファイルのマッピングはファイルを読み直します）、ガードページに
-  触れると、マッピングのない場所と同じく `SEGV_MAPERR` の `SIGSEGV` になります。
+  触れると、マッピングのない場所と同じく `SEGV_MAPERR` の `SIGSEGV` になります
+  （マッピングが許さないアクセスなら `SEGV_ACCERR` です）。
   システムコールのコピーは `EFAULT` になり、`MADV_POPULATE_READ` と
   `MADV_POPULATE_WRITE` も `EFAULT` を返します。ページを割り当てられない `mlock` は
   `ENOMEM` を返します。ガードは VMA を分けず、`MADV_DONTNEED` や重ねての指定の後も
@@ -3382,9 +3390,10 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   マウントで、`umount2` で外せます。そこのディレクトリ（`/proc`、`/dev` やその下のもの）は
   ディレクトリの上にバインドできます。マウントの場所より下のパスはそのディレクトリより下の
   カーネルのパスなので、カーネルがそこに生成するものを見せます。マウントのルートでの `..`
-  はマウントを出ます。そこを作業ディレクトリにすると、作業ディレクトリはマウントの場所で、
-  `getcwd` はそれを返します（ない名前は `chdir` でも `ENOENT`）。名前空間のファイル
-  （`/proc/<pid>/ns`、または `/proc/self/fd` を通したその記述子）のマウントは nsfs のもので、
+  はマウントを出て、マウントの場所の上のディレクトリに行きます（記述子からでも、`openat2` の
+  フラグ付きでも同じで、`RESOLVE_NO_XDEV` なら `EXDEV`）。そこを作業ディレクトリにすると、
+  作業ディレクトリはマウントの場所で、`getcwd` はそれを返します（ない名前は `chdir` でも
+  `ENOENT`）。名前空間のファイル（`/proc/<pid>/ns`、または `/proc/self/fd` を通したその記述子）のマウントは nsfs のもので、
   `ip netns` や `unshare` が名前空間を残すために作るものです。元のタスクが何をしても、その
   名前空間を保って見せます。mountinfo のルートはファイルの名前（`net:[...]`）です。このファイルは、
   `ns` のリンクを通しても、root を含めてだれも書き込みや変更ができません（`EPERM`）。自分の
@@ -3528,6 +3537,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   ユーザー名前空間のスーパーブロックにあるプログラムは、set-user-ID と set-group-ID の
   ビットもファイルケーパビリティもなしに実行します（`mnt_may_suid`）。スクリプトでは、
   実際に動くファイルであるそのインタープリターについてです。
+  記述子は、開いたときのマウントが今持つフラグに従います。`/proc/self/fd` のリンクでも、
+  カーネルが作るファイルでも、その後にマウントし直しても、移しても、覆っても、切り離しても同じです。
 
 - 読み出し専用のマウントや、読み出し専用のスーパーブロックのマウントは、Linux の
   `mnt_want_write` と同じところで、その前に来るエラーのあとに、書き込むものを `EROFS` で
@@ -3997,7 +4008,15 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   ない最初の名前空間の AF_UNIX のソケットには、ネットワークがありません（`ENOTTY`）。
   ほかのインターフェースの名前は `ENODEV` です。`SIOCGIFNAME`
   （`if_indextoname`）は、そのインデックスのデバイスの名前を答えます（なければ
-  `ENODEV`）。
+  `ENODEV`）。`SIOCGIFMTU`、`SIOCGIFHWADDR`、`SIOCGIFTXQLEN` は、デバイスの MTU、
+  リンクの種類とアドレス、キューの長さを netlink が見せるとおりに答え、`SIOCGIFMETRIC` と
+  `SIOCGIFMAP` は 0 を答えます。これらはどのファミリーのソケットでも使えます。AF_INET の
+  ソケットでは、`SIOCGIFADDR`、`SIOCGIFNETMASK`、`SIOCGIFBRDADDR`、`SIOCGIFDSTADDR` が
+  IPv4 アドレスのことを `eth0` や `eth0:1` のようなラベルで答えます。要求に入れたアドレスが
+  そのラベルにあればそのアドレスについて、なければラベルの最初のものについて答え、ラベルの
+  アドレスがなければ `EADDRNOTAVAIL` です。ほかの要求では、`:` から後ろはデバイスの名前に
+  含めません。`SIOCGIFCONF` は、すべての IPv4 アドレスのラベルとアドレスを、丸ごと入る数だけ
+  並べるか、全部でどれだけの大きさになるかを答えます。
 
 - netlink のソケット（`AF_NETLINK`、`SOCK_RAW` か `SOCK_DGRAM`、プロトコル
   `NETLINK_ROUTE`）は、作られたネットワーク名前空間のデバイス（ループバックと、下の veth の組の
@@ -4009,8 +4028,11 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     持つものは `EADDRINUSE`）を、0 ならプロセスの ID を、それが使われていれば負の ID を
     取ります。bind していないソケットは、`connect` か最初の送信で同じように bind されます。
     `getsockname` と `getpeername` はポートとグループを返し、ほかのソケットのポートへの
-    データグラムはそのソケットに届きます（なければ `ECONNREFUSED`）。グループへの
-    4193984 バイトを超えるものは `ENOBUFS` です。`recvmsg` は送り手の
+    データグラムはそのソケットに届きます（なければ `ECONNREFUSED`）。グループ（アドレスか
+    接続先のものの最小の番号）へのデータグラムは、まず、送り手と、宛先のポートのソケットを
+    除くグループのメンバーに、送り手からのものとして届きます。そのあと宛先のポートに届き、
+    カーネルのポートならリクエストとして受け取られます。送信の結果は後のほうの結果です。
+    グループへの 4193984 バイトを超えるものは `ENOBUFS` です。`recvmsg` は送り手の
     `sockaddr_nl` を返し、`MSG_PEEK` と `MSG_TRUNC` が使えます。`SO_RCVBUF`、
     `SO_SNDBUF`、`SO_RCVTIMEO`、`NETLINK_PKTINFO`、`NETLINK_BROADCAST_ERROR`、
     `NETLINK_NO_ENOBUFS`、`NETLINK_LISTEN_ALL_NSID`（ソケットの名前空間への
@@ -4156,7 +4178,10 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     経路も持ちます（`fib_add_ifaddr`）。どれも端を通ります（`RTA_OIF`）。端が上がると、
     リンクのメッセージの後でアドレスごとにそれらの経路ができます。下がると、ローカル経路の
     ほかは何も伝えずに消えます。上がっていてキャリアがない間は `RTNH_F_LINKDOWN` です
-    （`fib_check_nh_nongw`、`NETDEV_CHANGE`）。ゲスト自身が足す、ゲートウェイのない端を
+    （`fib_check_nh_nongw`、`NETDEV_CHANGE`）。アドレスを消すと、そのプライマリのアドレスを
+    送信元とする経路も消えます。ただし、同じプライマリを持つ別のアドレスにもある `broadcast` と
+    `local` の経路は残ります（`fib_del_ifaddr`）。すでに `broadcast` の経路があるアドレスには、
+    ローカルの経路だけができます（`fib_valid_prefsrc`）。ゲスト自身が足す、ゲートウェイのない端を
     通る経路も取ります（端が下がっていれば `ENETDOWN`、ないデバイスは `ENODEV`）。
     ゲートウェイ（`RTA_GATEWAY`）のある経路は、`fib_check_nh_v4_gw` と同じく確かめて、
     名前の端を、なければゲートウェイへの経路が通る端を通します。リンクスコープ以下の
@@ -4271,7 +4296,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     IPv6 のソケットは、それを IPv4 の送り元として持つので（`__inet6_bind`）、IPv4 への
     経路が失敗します。UDP の `sendto` と `connect`、TCP の `connect` は、グループか限定
     ブロードキャストのアドレスからでは `EINVAL`、サブネットのものからでは `ENETUNREACH`
-    です。端のアドレス、または上がっている間の `lo` のアドレスにバインドしたソケット
+    です。バインドしたあとで名前空間から取り除かれた IPv4 のアドレスからも、戻るまでは同じで、接続した
+    UDP のソケットの `send` も失敗します。`IP_TRANSPARENT` のソケットは別です。
+    端のアドレス、または上がっている間の `lo` のアドレスにバインドしたソケット
     からのグループや限定ブロードキャストのアドレスへのものは、経路がなくてもそのデバイスから
     出ます（`ip_route_output_key_hash_rcu`）。
   - **IPv4 のマルチキャストのグループ:** UDP のソケットは `IP_ADD_MEMBERSHIP` と
@@ -4894,6 +4921,11 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   - **グループ:** ソケットのグループは 64 で（0 とそれを超えるものは `EINVAL`）、誰でも
     入れます。`nlctrl` の `notify` はグループ 16 で、ファミリーが増えも減りもしないので
     何も届きません。
+
+- プロトコル `NETLINK_USERSOCK` の netlink ソケットは、プログラムどうしが伝え合うための
+  もので、自分のポートと 32 のグループを持ちます。そのポートやグループへの送信と `connect`
+  は誰でもできますが、グループに入るには `CAP_NET_ADMIN` が要ります（`EPERM`）。カーネルの
+  ソケットはないので、ポート 0 への送信は、グループに届いたものも `ECONNREFUSED` です。
 
 - ソケット診断の netlink ソケット（プロトコル `NETLINK_SOCK_DIAG`）は、Linux の
   `sock_diag`、`unix_diag`、`inet_diag`、`tcp_diag`、`udp_diag` と同じく、作られた
@@ -5540,6 +5572,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `/dev` の直下では、`..` を含まないパスで、`/dev` が読み取り専用でないときだけです。それ以外は、これまでと同じ答えです。
   名前までの途中に検索できないディレクトリがあると、これらより先に `EACCES` です。カーネルが生成するディレクトリや `/dev/mqueue` の中のどの名前でも、また元の名前が見つかった後の `link` の新しい名前ならどこでも同じです。
   こうした名前を消す・動かす呼び出し（`unlink`、`rmdir`、`rename`）も、先に途中のディレクトリを確かめます。
+  名前を調べるどの呼び出しも同じで、bind マウントが別の場所に見せている名前でも変わりません。
 
 - パスの末尾のスラッシュ、またはパスの最後にあるシンボリックリンクの中身の末尾のスラッシュは、
   いくつあってもディレクトリを求めます。そこにあるのがファイルなら、リンクをたどるどの呼び出しでも
@@ -7944,8 +7977,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   - コンテキストの `len` は UDP ヘッダとペイロードの長さ、`protocol` は `ETH_P_IP` か
     `ETH_P_IPV6`、`pkt_type` は `PACKET_HOST`、`PACKET_BROADCAST` か
     `PACKET_LOOPBACK`、`ifindex` と `ingress_ifindex` はループバック（1）か、届いた veth
-    の端、`priority` は送り手の `SO_PRIORITY` で、veth ペアを越えると 0
-    （`____dev_forward_skb`）、`hash` は接続したソケットの `sk_txhash`、IPv6 ではフロー
+    の端、`priority` と `mark` は送り手の `SO_PRIORITY` と `SO_MARK`、または `sendmsg` で
+    渡した値（veth ペアを越えると 0。`mark` は別の名前空間へ越えたときだけ。
+    `____dev_forward_skb`）、`hash` は接続したソケットの `sk_txhash`、IPv6 ではフロー
     のもの、ほかは 0 で、残りは 0 です。古典的な読み出しも同じものを見て、`SKF_AD_HATYPE`
     は `ARPHRD_LOOPBACK` か `ARPHRD_ETHER`、`SKF_AD_PAY_OFFSET` は 8 です。ヘルパーは
     送ったタスクとして動きます。Linux のソフト割り込みが受信をそのコンテキストで動かすため
@@ -8813,11 +8847,12 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     `SO_ERROR` で）。
   - **データ**：`read`、`write`、`send`／`recv`、`sendto`／`recvfrom`、
     `sendmsg`／`recvmsg` を、`MSG_PEEK`、`MSG_WAITALL`、`MSG_DONTWAIT`、
-    `MSG_NOSIGNAL` とともに使えます。TCP でブロックする `MSG_PEEK` は、`MSG_WAITALL` と一緒なら、
-    Linux と同じく、求めたバイトがすべて届くまで待ち、データを残します。時間切れ、入力の終わり、
-    エラー、シグナル、すぐ次に来た緊急バイトでは、それより少なくても返します。バッファーに
-    書き込めないバイトが届いたときは、その手前までを返します。`SO_PEEK_OFF` は、見つけた分ずつ
-    進みます。書き込みはすべて送るまで続きます。相手が
+    `MSG_NOSIGNAL` とともに使えます。TCP でブロックする `MSG_WAITALL` 付きの受信は、
+    Linux と同じく、求めたバイトがすべて届くまで待ちます。`MSG_PEEK` も付いていれば、データを
+    残します。時間切れ、入力の終わり、エラー、シグナル、すぐ次に来た緊急バイトでは、それより
+    少なくても返します。バッファーに書き込めないバイトが届いたときは、その手前までを返します。
+    そのエラー、緊急バイト、書き込めなかったバイトは、次の呼び出しが受け取ります。`SO_PEEK_OFF` は、
+    覗き見が見つけた分ずつ進みます。書き込みはすべて送るまで続きます。相手が
     リセットした接続は、その誤りを 1 回返し、そのあとは入力の終わりです。接続したことの
     ないソケットや、`shutdown(SHUT_WR)` のあとの送信は `EPIPE` で、`SIGPIPE` も
     送ります。接続したことのないソケットの受信は `ENOTCONN`、読み込みを閉じたあとなら
@@ -8963,7 +8998,13 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     保ちます（`__ip_sock_set_tos`）。負の長さはどのレベルでも `EINVAL` です。`SOL_SOCKET` では、
     `SO_BINDTODEVICE` を除き、`int` より短い長さ（`EINVAL`）と読めないポインター（`EFAULT`）を、
     名前を見る前に調べます。`SO_PRIORITY` は 0 から 6 までで、`CAP_NET_RAW` か `CAP_NET_ADMIN` が
-    あればどの値でも設定できます（なければ `EPERM`）。`IPV6_V6ONLY` はヌルポインターなら 0 です。
+    あればどの値でも設定できます（なければ `EPERM`）。パケットは送り手の `SO_MARK` と
+    `SO_PRIORITY` を運びます。veth ペアを越えると優先度は消え、別のネットワーク名前空間へ越えると
+    マークも消えます。データグラムでは、`sendmsg` の同じ名前の
+    制御メッセージがその代わりになり、同じケーパビリティが要ります。`IP_TOS` のメッセージも優先度を
+    決めます。`SO_RCVMARK` や `SO_RCVPRIORITY` を設定した UDP のソケットは、それらを制御メッセージ
+    （`SO_MARK`、`SO_PRIORITY`）として、タイムスタンプの次に受け取ります。TCP と AF_UNIX は両方の
+    オプションを保持するだけで、何も渡しません。`IPV6_V6ONLY` はヌルポインターなら 0 です。
     ソケットにないレベルを読むと、IPv4 のソケットでは `EOPNOTSUPP`、IPv6 のソケットでは
     `ENOPROTOOPT` です。`SO_TIMESTAMP` とその仲間、`SO_TIMESTAMPING` は AF_UNIX のソケットと同じく
     設定して読み出せ、`SOF_TIMESTAMPING_OPT_ID` には TCP のソケットの接続が要ります
@@ -9281,7 +9322,8 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   ファミリーは `EAFNOSUPPORT` です。IPv6 のソケットは `AF_INET` のアドレスにも送信と
   接続ができ、名前には IPv4-mapped で出ます（`IPV6_V6ONLY` なら、送信は `ENETUNREACH`、
   接続は `EAFNOSUPPORT`）。送信の `AF_UNSPEC` はアドレスなしと同じで、ほかのファミリーは
-  `EINVAL` です。TCP の送信はアドレスを見ません。
+  `EINVAL` です。IPv4-mapped のアドレスに `bind` したものは、IPv6 のアドレスには送信も接続も
+  できず（`EAFNOSUPPORT`）、`::` は `::ffff:127.0.0.1` になります。TCP の送信はアドレスを見ません。
   データグラムは IPv4 で 65507 バイト、IPv6 で 65527 バイトまでで（超えると
   `EMSGSIZE`）、空でもよく、読み手のバッファに切り詰められます（`MSG_TRUNC`）。
   `FIONREAD` は最初のものの長さです。`MSG_MORE` 付きの送信と、`UDP_CORK` を設定している間の
@@ -9512,6 +9554,9 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   `rt_sigsuspend` は、シグナルのマスクを渡されたマスクに置き換えてハンドラが動くまで待ちます。
   ハンドラはそのマスクで動き、終わると元のマスクに戻ります。Linux と同じく、そのマスクは停止の間も
   残るので、停止中に送られた、そのマスクだけが通すシグナルは、停止が終わるときに受け取ります。
+- ハンドラーのフレームの `trapno`、`err`、`cr2` は、扱うシグナルが何であっても、スレッド自身の
+  コードの例外のうち、シグナルになった最後のものの値です。Linux と同じくタスクごとに保ち、
+  新しいスレッドとプロセスは作った側の値で始まり、`exec` でも残ります。
 - スレッドはユーザー空間に戻るとき、Linux の `exit_to_user_mode_loop` と同じく、受け取れる
   シグナルをすべて取り出します。まず自分に保留中のものを番号順に、次にプロセスのものを番号順に
   取り出し（`dequeue_signal`）、同期的なもの（`SIGSEGV`、`SIGBUS`、`SIGILL`、`SIGTRAP`、
@@ -9519,6 +9564,12 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   フレームは前のフレームの上に、そのハンドラが動くときのマスクで積むので、最後のフレームの
   ハンドラが最初に動き、そのマスクがブロックするシグナルは、その `rt_sigreturn` まで待ちます。
   スレッドが中にいたシステムコールを再開できるのは、最初のものだけです。
+- 代替シグナルスタックの規則は Linux と同じで、`sigaltstack` でも `rt_sigreturn` のフレームでも
+  変わりません。システムコールなら断るもの、あるいはスレッドが今その上で動いているものを
+  フレームが示しても、スタックはそのままで、フレームは戻します。スタックの上端はその上に含み、
+  最も低いアドレスは含みません。`SS_AUTODISARM` 付きのスタックの上にいることにはならず、
+  それはどのハンドラーが始まっても外れます。フレームが代替スタックからはみ出すシグナルは
+  配送せず、スレッドは `SIGSEGV` を受けます。
 - フレームを戻せない `rt_sigreturn` は、Linux と同じく、読めたフレームのマスクを先に入れ、
   それからカーネルからの `SIGSEGV`（`SI_KERNEL`）を強制します。これは待っているシグナルより
   先に取られ、スレッドがブロックまたは無視していればプロセスを終わらせます。そうでなければ
@@ -9536,8 +9587,12 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   戻すとフレームが言う `ss` が読み込めない場合は、レジスターも含めて戻せないフレームです
   （[制限事項](./limitations)）。スタックポインターがユーザー空間より上にあるフレームも、
   戻せないフレームではありません。スレッドはそのスタックポインターで続き、それを使う命令が
-  そこでフォールトします。そのスタックで動くはずのハンドラのシグナルは、`SIGSEGV` に
-  なります。
+  そこでフォールトします。
+- そのようなスタックなどで、ハンドラのフレームを書けないシグナルは、Linux の `force_sigsegv` と
+  同じく、カーネルからの `SIGSEGV` になります。代替スタックのある `SIGSEGV` のハンドラは、
+  スレッドが持っていたレジスターとマスクでそれを受け取ります。そのハンドラがないとき、
+  `SIGSEGV` がブロックか無視されているとき、`SIGSEGV` 自身のハンドラのフレームを書けないときは、
+  プロセスが終わります。
 - `sigaction` は Linux が知っているフラグ（`UAPI_SA_FLAGS`: `SA_NOCLDSTOP`、`SA_NOCLDWAIT`、
   `SA_SIGINFO`、`SA_ONSTACK`、`SA_RESTART`、`SA_NODEFER`、`SA_RESETHAND`、
   `SA_EXPOSE_TAGBITS`、`SA_RESTORER`）だけを残して見せるので、プログラムは

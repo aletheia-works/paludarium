@@ -1684,7 +1684,7 @@ impl Kernel {
             // have given comes now (`user_single_step_report`, SIGTRAP with
             // TRAP_BRKPT at the address after it).
             Some((Mode::Step, _, _)) => {
-                signals::queue(
+                signals::queue_fault(
                     &mut thread.state,
                     signals::PendingSignal {
                         target: signals::PendingTarget::Thread,

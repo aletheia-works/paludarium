@@ -93,13 +93,21 @@ fn directory_of(files: &Files, dir: u64, raw: &[u8]) -> Option<Route> {
 }
 
 /// The directory that holds the last name of `raw` is there (`ENOENT`) and one
-/// (`ENOTDIR`), as `filename_parentat` finds it.
+/// (`ENOTDIR`), as `filename_parentat` finds it. Where the file system tells of
+/// none, as on a way through a link of `/proc`, a name that is there says that
+/// it is.
 fn holder_there(files: &Files, (dir, raw): (u64, &[u8])) -> Result<(), Errno> {
-    match directory_of(files, dir, raw) {
-        Some(holder) if files.fs().metadata(&holder, true)?.mode & TYPE != DIRECTORY => {
-            Err(Errno::ENOTDIR)
-        }
-        _ => Ok(()),
+    let raw = trimmed(raw);
+    let end = raw.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
+    let Ok(holder) = files.path(dir, [&raw[..end], b"."].concat()) else {
+        return Ok(());
+    };
+    let there = |path: Route| files.fs().metadata(&path, false).is_ok();
+    match files.fs().metadata(&holder, true) {
+        Ok(stat) if stat.mode & TYPE != DIRECTORY => Err(Errno::ENOTDIR),
+        Err(Errno::ENOENT) if files.path(dir, raw.to_vec()).is_ok_and(there) => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Ok(()),
     }
 }
 
@@ -1706,7 +1714,11 @@ pub(crate) fn rename(
     // Both ways are walked before either last name is looked up.
     if names.is_none() {
         holder_there(files, old)?;
-        holder_there(files, new)?;
+        // One that is missing is told of as the names are.
+        match holder_there(files, new) {
+            Err(Errno::ENOENT) => {}
+            found => found?,
+        }
     }
     // `filename_renameat2`: two names in directories of one mount
     // (else EXDEV, which the call finds), then that mount writable.

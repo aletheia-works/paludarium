@@ -2331,6 +2331,8 @@ mod linux {
         remount_in_use => ("remount-in-use", "remount-in-use", root),
         // Mounts, and becomes another user.
         rename_dots => ("rename-dots", "rename-dots", root),
+        // Mounts a tmpfs in a mount namespace of its own, and becomes another user.
+        rename_link_order => ("rename-link-order", "process", root),
         // Linux master keeps to the hop found through the device named (d25e7e9d8a6c);
         // makes a network namespace with a veth pair (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         route6_named_device => ("route6-named-device", "route6-named-device", root, latest),

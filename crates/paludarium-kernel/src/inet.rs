@@ -12,7 +12,7 @@
 //! ([`crate::loopback`]): a connection to a loopback address where a guest
 //! socket listens reaches it in the kernel, whatever the policy allows.
 use crate::deadlines::{Due, NEVER};
-use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, ReadinessHub};
+use crate::events::{CLOEXEC, INPUT, NONBLOCK, ROOM, ROOM_BAND, ReadinessHub};
 use crate::fasync::{FileOwner, Notice, Reason, Registration};
 use crate::interface::{Flow6, Route6};
 use crate::loopback::segments::{Ask, Push, SenderTimer};
@@ -5673,7 +5673,13 @@ impl InetSocket {
         }
         let ends = !peek && buf.len() > 0;
         let queued = stream.queued().0.saturating_sub(from);
-        if s.read_shut && queued == 0 {
+        // `tcp_recvmsg_locked` with nothing queued: the peer's end, then an
+        // error, then the socket's own shutdown.
+        let ended = s.error.is_some() && stream.ended();
+        if queued == 0 && (s.read_shut || ended) {
+            if !ended && let Some(error) = s.error.take() {
+                return Err(error);
+            }
             s.eof_read |= ends && stream.readiness().read_closed;
             return Ok(Received::bytes(0));
         }
@@ -5917,7 +5923,14 @@ impl InetSocket {
         let written = if bytes.is_empty() && !whole {
             Err(Errno::EAGAIN)
         } else {
-            stream.write_ended(bytes)
+            // Before its bytes reach the peer, which would read the urgent
+            // one with them.
+            stream.write_ended(bytes, |n| {
+                if let Some((link, side)) = Self::joined(&s) {
+                    let last = bytes[..n].last().copied().filter(|_| push.urgent);
+                    link.wrote(side, n, last);
+                }
+            })
         };
         // The memory limit has no room for them: none is queued. A failed
         // connection's error, which may be the same, is not that.
@@ -5931,10 +5944,6 @@ impl InetSocket {
         {
             s.counts.written += n as u64;
             s.counts.wrote = self.now();
-        }
-        if let (Ok(n), Some((link, side))) = (&written, Self::joined(&s)) {
-            let last = bytes[..*n].last().copied().filter(|_| push.urgent);
-            link.wrote(side, *n, last);
         }
         written
             .map(|n| (n, end))
@@ -6319,6 +6328,9 @@ impl InetSocket {
                 Phase::Open => {
                     if how != 1 {
                         s.read_shut = true;
+                        if let Some((link, side)) = Self::joined(&s) {
+                            link.shut_reading(side);
+                        }
                     }
                     if how != 0 {
                         stream.shutdown_write();
@@ -10548,7 +10560,8 @@ impl FileHandle for InetSocket {
             let error = u32::from(s.error.is_some() || !s.errors.is_empty()) * POLLERR;
             let ends = (u32::from(s.read_shut) * POLLRDHUP)
                 | (u32::from(s.read_shut && s.write_shut) * POLLHUP);
-            return Ok((OUT | (u32::from(ready) * IN) | error | ends, input, output));
+            let ready = u32::from(ready) * INPUT;
+            return Ok((ROOM_BAND | ready | error | ends, input, output));
         }
         self.settle();
         let options = *self.options();
@@ -10558,7 +10571,7 @@ impl FileHandle for InetSocket {
         // (`inet_csk_listen_poll`).
         if let Some(listen) = &s.listen {
             let (input, output) = Self::changes(&s);
-            return Ok((u32::from(listen.waiting() > 0) * IN, input, output));
+            return Ok((u32::from(listen.waiting() > 0) * INPUT, input, output));
         }
         // The stream's readiness, its phase and what it counts are of one
         // moment, as a host connection moves on from connecting to open to
@@ -10576,8 +10589,8 @@ impl FileHandle for InetSocket {
         Self::collect_stamps(&mut s);
         let error = u32::from(s.error.is_some() || !s.errors.is_empty()) * POLLERR;
         let (Some(stream), Some((ready, phase))) = (s.stream.clone(), read) else {
-            let read_end = u32::from(s.read_shut) * (IN | POLLRDHUP);
-            let mask = OUT | POLLHUP | read_end | error;
+            let read_end = u32::from(s.read_shut) * (INPUT | POLLRDHUP);
+            let mask = ROOM | POLLHUP | read_end | error;
             return Ok((mask, s.came.others, s.came.others));
         };
         // An urgent byte waiting is `POLLPRI`; not inline, a read at its mark
@@ -10593,7 +10606,7 @@ impl FileHandle for InetSocket {
         }
         let mask = match phase {
             Phase::Connecting => 0,
-            Phase::Failed(_) => IN | OUT | POLLHUP | POLLRDHUP,
+            Phase::Failed(_) => INPUT | ROOM | POLLHUP | POLLRDHUP,
             Phase::Open => {
                 // What is written and not sent must be less than half the
                 // low-water mark too (`tcp_stream_memory_free`, woken).
@@ -10605,8 +10618,8 @@ impl FileHandle for InetSocket {
                 }
                 let read_end = ready.read_closed || s.read_shut;
                 (u32::from(urgent) * crate::events::PRI)
-                    | (u32::from(readable || s.read_shut) * IN)
-                    | (u32::from(writable) * OUT)
+                    | (u32::from(readable || s.read_shut) * INPUT)
+                    | (u32::from(writable) * ROOM)
                     | (u32::from(read_end) * POLLRDHUP)
                     | (u32::from(read_end && write_end) * POLLHUP)
             }

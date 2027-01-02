@@ -194,7 +194,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `EINVAL`、`EBADF`、`EOVERFLOW`、ファイルの大きさの上限の 2⁶³ - 1 バイト（`/proc` では
   2³¹ - 1 バイト）から先へは `EFBIG`、
   同じファイルの中で範囲が重なると `EINVAL`、負のオフセットは `EINVAL`）。コピーはその上限でも
-  止まります。`RLIMIT_FSIZE` とこの上限を確かめるのは、コピーするものがあるときだけです。`sendfile` は、通常のファイル（メッセージキューのファイルは除きます。`EINVAL`）を書き込める任意のファイルに送ります。
+  止まります。`RLIMIT_FSIZE` とこの上限を確かめるのは、コピーするものがあるときだけです。`sendfile` は、通常のファイル（メッセージキューのファイルは除きます。`EINVAL`）を、`splice` で書き込める任意のファイルに送ります。
+  ほかの種類のファイルからパイプへは、`splice` と同じものを送ります。ソケットや端末のバイトがそうで、
+  パイプが空きと読み手を先に答えます。パイプや eventfd のように `splice` で読めないファイルは `EINVAL` です。
+  パイプでないファイルへ送れるのは、`/dev/zero` のように位置を動かせて `splice` で読めるものだけです
+  （`splice_direct_to_actor`）。パイプ、ソケット、端末からは、送るものが無くても `EINVAL` です。
   名前空間のファイル、pidfd、秘密の memfd、`/proc/<pid>/clear_refs` には、`sendfile` に渡す読み出しが
   ありません。送り先のパイプが読み手と空きを先に答え、そのあと呼び出しは `EINVAL` になって、読み出しと
   書き込みを 1 回ずつ数えます。ただし 0 バイトの求めは、パイプへは 0 で、`clear_refs` からはどの
@@ -362,8 +366,17 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （BPF ファイルシステムのディレクトリとシンボリックリンクは Linux と同じく 0）。ブロックは使わず
   （`st_blocks` は 0）、そこにあるシンボリックリンクは、指す先が 128 バイト以上のときだけ
   1 ページを使います（BPF ファイルシステムのリンクは、長くてもブロックを使いません）。
+  カーネルが `/proc`、`/sys`、POSIX メッセージキューに作るものも、示すサイズによらず
+  ブロックを使いません。
   `lseek` で動かせるのは先頭か今の位置からだけで、`SEEK_END`、`SEEK_DATA`、`SEEK_HOLE` は
   tmpfs と同じく `EINVAL` です。
+
+- メモリ上のディレクトリの更新時刻は、その中の名前を作る、消す、変える、リンクで増やすたびに
+  変わります。別のディレクトリへの `rename` や名前の交換では、両方のディレクトリが変わります。
+  呼び出しが失敗したときと、`rename` の 2 つの名前が同じファイルのときは変わりません。
+  ファイルの更新時刻は、サイズが変わらないときも含めて `ftruncate` と `fallocate` のたびに
+  変わり、パスの `truncate` では、サイズが変わるかページがあるときに変わります。どれも tmpfs
+  （`shmem_setattr`、`shmem_fallocate`）と同じです。
 
 - メモリ上の通常のファイルとディレクトリは、tmpfs と同じ inode フラグを保持します。
   `FS_IMMUTABLE_FL`、`FS_APPEND_FL`、`FS_NODUMP_FL`、`FS_NOATIME_FL` の 4 つです。
@@ -799,6 +812,14 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `/dev/full`、`/dev/urandom`、プロセスの `/proc` のディレクトリのファイル）は `POLLIN`、
   `POLLOUT`、`POLLRDNORM`、`POLLWRNORM` を返し（`DEFAULT_POLLMASK`）、`epoll_ctl` は拒みます
   （`EPERM`）。`/dev/random` は `POLLIN` と `POLLRDNORM` を返します。
+  パイプ、ソケット、POSIX メッセージキュー、inotify、fanotify、epoll は、`POLLIN` とともに
+  `POLLRDNORM`、`POLLOUT` とともに `POLLWRNORM` を返し、
+  TCP のほかのソケットは `POLLWRBAND` も返します（`pipe_poll`、`tcp_poll`、`unix_poll`、
+  `datagram_poll`）。どれか 1 つだけを待っても、それで待ちが終わります。
+
+- `epoll_ctl` が確かめる順は、Linux 7.4 の `do_epoll_ctl_file` と同じです。`EPOLL_CTL_DEL` のほかで
+  読むイベント（`EFAULT`）、2 つの記述子（`EBADF`）、ファイルをポーリングできるか（`EPERM`）の
+  あとで、1 つ目が epoll で、ファイルがそれ自身でないことと、操作（`EINVAL`）を見ます。
 
 - `ppoll`・`select`・`pselect6` も同じように待ちます。Linux と同じく、残りの時間を
   タイムアウトの引数に書き戻し（0 のタイムアウトには書き戻しません）、`ppoll` と
@@ -851,7 +872,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （`F_OFD_SETLK`、`F_OFD_SETLKW`、`F_OFD_GETLK`）で、互いにぶつかります。ある範囲のロックは、
   `posix_lock_inode` と同じく、そこにある持ち主自身のロックを置き換え、分け、まとめます。
   `F_GETLK` は、最初にぶつかるロックを掛けたプロセスの PID（記述のロックは -1）とともに返し、なければ
-  `F_UNLCK` を返します。引数は `fcntl_getlk` と `fcntl_setlk` の順に確かめます（whence、
+  `F_UNLCK` を返します。`F_OFD_GETLK` に `F_UNLCK` を渡すと、代わりに、そこにある記述自身の最初のロックを
+  返します（`posix_test_locks_conflict`）。引数は `fcntl_getlk` と `fcntl_setlk` の順に確かめます（whence、
   `EINVAL` か `EOVERFLOW` になる範囲、種類、記述子のアクセスで許されない種類の `EBADF`、
   OFD ロックの `l_pid`）。表のレコードロックは、その表を使うタスクがそのファイルの記述子を
   どれか閉じるか、表を使う最後のタスクが終わると外れ、`fork` や `execve` では外れません。
@@ -1072,6 +1094,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   確かめ（`EINVAL`）、2 つのディスクリプタを取り（`EMFILE`）、ソケットを作ってから、その番号を
   1 つずつ書きます（`EFAULT`。1 つ目は書かれていることがあります）。なので、ソケットの
   ないファミリーやプロトコル、種類では、配列は元のままです。プロトコルは 0 か `PF_UNIX` です。
+
+- `shutdown(SHUT_RD)` のあとも、ストリームとパケットのソケットは、中で待っている
+  ものを渡し、そのあとは、待つはずの呼び出しにも終わりを返します
+  （`unix_stream_read_generic`、`__skb_wait_for_more_packets`）。もう一方の端の送信は
+  `EPIPE` です。
 
 - `recvmsg` と `recvfrom` は、Linux の AF_UNIX のソケットと同じくフラグを扱います。
   `MSG_PEEK` はデータを残し、受け渡すディスクリプタの写しを渡します。`MSG_WAITALL` は、
@@ -1609,7 +1636,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 
 - `mremap` は、後ろが空いていればその場で広げ、空いていなければ `MREMAP_MAYMOVE` で
   中身ごと動かします。`MREMAP_FIXED` と `MREMAP_DONTUNMAP` も使えます。共有のメモリは、
-  動かしても `fork` した相手と共有したままです。ファイルのマッピングは、ファイルの
+  動かしても `fork` した相手と共有したままです。共有の匿名メモリと System V の共有メモリの
+  大きさは作ったときのままで、それより先まで広げたマッピングや、`remap_file_pages` で
+  先を映したマッピングは、そこで `SIGBUS` になります。ファイルのマッピングは、ファイルの
   続きの上へ広げられ、そのページは初めて触れたときに読み込みます。また、複数の
   マッピングにまたがる範囲を
   `MREMAP_FIXED` で動かすと、`EFAULT` になります（最近の Linux は動かせます）。
@@ -1900,9 +1929,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   0 を待つものを、次に値を変える待ちを、どの待ち行列も待ち始めた順に試します。
   `SEM_UNDO` の調整値はプロセスの undo リストに持ちます。このリストは `CLONE_SYSVSEM` で
   共有し（`pthread_create` はこれを渡します）、`fork` では共有しません。`SETVAL` と
-  `SETALL` は調整値を消します。リストを共有する最後のスレッドが、終わるとき、または
+  `SETALL` は調整値を消します。セットが断った呼び出しも、すべて 0 の調整値を残します
+  （`find_alloc_undo`）。リストを共有する最後のスレッドが、終わるとき、または
   `unshare`（`CLONE_SYSVSEM` か `CLONE_NEWIPC`）やほかの IPC 名前空間への `setns` で
-  リストを離れるときに、Linux と同じく 0 と `SEMVMX` の間に収めて値に足します。
+  リストを離れるときに、Linux と同じく 0 と `SEMVMX` の間に収めて値に足し、セットの
+  `sem_otime` を書きます。
 
 - System V のメッセージキュー（`msgget`、`msgsnd`、`msgrcv`、`msgctl`）も、スレッドの
   IPC 名前空間のものです。確かめる内容とその順序は Linux の `ipc/msg.c` と同じで、上限は
@@ -3249,6 +3280,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `open` を除いて `ESRCH`）。プロセスやスレッドの
   ディレクトリでの `getcwd` は、`proc_flush_pid` が dentry キャッシュから外すので `ENOENT`
   です。`fd` や `task` ではパスを返します。
+  どのプロセスが、どのマウント名前空間でしたものでも、`rmdir` か、そこへの名前変更で消された
+  作業ディレクトリでも、`getcwd` は `ENOENT` です。`/proc/<pid>/cwd` は後ろに ` (deleted)` が付き、
+  そのパスに別のディレクトリができていても、中の名前は見つからず、作れません。
   生成される `/proc` と `/dev` がほかのルートの下にあるのは、それをバインドマウントした場所か、
   proc ファイルシステムをマウントした場所だけです。
 
@@ -8872,7 +8906,11 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     少なくても返します。バッファーに書き込めないバイトが届いたときは、その手前までを返します。
     そのエラー、緊急バイト、書き込めなかったバイトは、次の呼び出しが受け取ります。`SO_PEEK_OFF` は、
     覗き見が見つけた分ずつ進みます。書き込みはすべて送るまで続きます。相手が
-    リセットした接続は、その誤りを 1 回返し、そのあとは入力の終わりです。接続したことの
+    リセットした接続は、その誤りを 1 回返し、そのあとは入力の終わりです。その前に相手の
+    終わりが来ていれば、返すのは終わりだけです（`tcp_recvmsg_locked`）。読み取りを
+    閉じた接続でも、中で待っているものは読め、そのあとに来ることもあります。両方向を
+    閉じ、相手がまだ終えていない接続だけは、来たバイトにリセットで答え、自分も
+    `ECONNRESET` で失敗します。接続したことの
     ないソケットや、`shutdown(SHUT_WR)` のあとの送信は `EPIPE` で、`SIGPIPE` も
     送ります。接続したことのないソケットの受信は `ENOTCONN`、読み込みを閉じたあとなら
     入力の終わりです。
@@ -9620,6 +9658,9 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   スレッドが持っていたレジスターとマスクでそれを受け取ります。そのハンドラがないとき、
   `SIGSEGV` がブロックか無視されているとき、`SIGSEGV` 自身のハンドラのフレームを書けないときは、
   プロセスが終わります。
+- `SA_RESETHAND` は、ハンドラが始まるときに動作を既定へ戻し、フラグとマスクは残します。
+- `rt_sigtimedwait` と signalfd は、シグナルを届けるときと同じく、`SIGSEGV`、`SIGBUS`、`SIGILL`、`SIGTRAP`、
+  `SIGFPE`、`SIGSYS` を、それより小さい番号のものより先に取ります（`next_signal` の `SYNCHRONOUS_MASK`）。
 - `sigaction` は Linux が知っているフラグ（`UAPI_SA_FLAGS`: `SA_NOCLDSTOP`、`SA_NOCLDWAIT`、
   `SA_SIGINFO`、`SA_ONSTACK`、`SA_RESTART`、`SA_NODEFER`、`SA_RESETHAND`、
   `SA_EXPOSE_TAGBITS`、`SA_RESTORER`）だけを残して見せるので、プログラムは

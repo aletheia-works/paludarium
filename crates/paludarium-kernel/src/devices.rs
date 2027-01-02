@@ -446,6 +446,12 @@ pub(crate) fn ioctl(
     Some(given())
 }
 
+/// Whether `file` is an open `kind`.
+pub(crate) fn is(file: &dyn FileHandle, kind: Kind) -> bool {
+    let device = file.as_any().and_then(|any| any.downcast_ref::<Device>());
+    device.is_some_and(|device| device.kind == kind)
+}
+
 /// An open memory device: null reads nothing, zero and full read zeros,
 /// random and urandom read the host's random bytes; full refuses writes with
 /// ENOSPC, and the others take them all.

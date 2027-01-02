@@ -2015,6 +2015,23 @@ fn readable(f: &mut Fixture, fd: u64) -> u32 {
         .unwrap()
         .0
 }
+/// A TCP socket gives `POLLWRNORM` with `POLLOUT`, a UDP one `POLLWRBAND`
+/// too, and both `POLLRDNORM` with `POLLIN` (`poll-normal-bits.c`).
+#[test]
+fn inet_sockets_give_the_normal_bits_of_a_poll() {
+    let mut f = network_fixture(&[]);
+    let tcp = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    assert_eq!(readable(&mut f, tcp), 0x114);
+    let udp = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    assert_eq!(readable(&mut f, udp), 0x304);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 0);
+    assert_eq!(f.ret(49, [udp, DATA + 0x100, 16, 0, 0, 0]), 0);
+    let name = name_of(&mut f, 51, udp);
+    let port = u16::from_be_bytes([name[2], name[3]]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+    assert_eq!(f.ret(44, [udp, DATA, 1, 0, DATA + 0x100, 16]), 1);
+    assert_eq!(readable(&mut f, udp), 0x345);
+}
 /// `getsockopt(TCP_INFO)` of `fd` with room for `room` bytes: the length
 /// it gave and the bytes.
 fn tcp_info(f: &mut Fixture, fd: u64, room: u32) -> (u64, Vec<u8>) {
@@ -2168,7 +2185,7 @@ fn loopback_servers_listen_and_accept() {
         Errno::EAGAIN.to_syscall_return()
     );
     let client = loopback_client(&mut f, port);
-    assert_eq!(readable(&mut f, listener), 1);
+    assert_eq!(readable(&mut f, listener), 0x41);
     f.mem
         .write(GuestAddr(DATA + 0x40), &16u32.to_le_bytes())
         .unwrap();
@@ -2341,7 +2358,7 @@ fn loopback_connections_in_progress_and_refused() {
     assert_eq!(readable(&mut f, waiting), 0);
     f.host.now.store(SECOND, Ordering::SeqCst);
     assert_eq!(f.ret(42, [waiting, DATA + 0x100, 16, 0, 0, 0]), 0);
-    assert_eq!(readable(&mut f, listener), 1);
+    assert_eq!(readable(&mut f, listener), 0x41);
     // A port no guest socket listens on: a reset.
     let nobody = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
     inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 9);
@@ -2390,7 +2407,7 @@ fn a_dropped_handshake_is_tried_again_until_it_times_out() {
     let closed = nonblocking(&mut f, port);
     assert_eq!(syns(&f), 1);
     assert_eq!(f.ret(3, [closed, 0, 0, 0, 0, 0]), 0);
-    assert_eq!(readable(&mut f, listener), 1);
+    assert_eq!(readable(&mut f, listener), 0x41);
     assert_eq!(syns(&f), 0);
     // The tries run at their times though no one looks at a socket.
     let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
@@ -3397,7 +3414,7 @@ fn a_listener_s_least_ttl_holds_for_its_requests() {
             let client = waiting(&mut f);
             least(&mut f, value);
             assert_eq!(f.ret(1, [client, DATA, 5, 0, 0, 0]), 5);
-            assert_eq!(readable(&mut f, listener), opens, "{v6} {value}");
+            assert_eq!(readable(&mut f, listener), opens * 0x41, "{v6} {value}");
             if opens == 1 {
                 let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
                 // The accepted socket has what its listener took by then.
@@ -3436,7 +3453,7 @@ fn a_listener_s_filter_sees_the_client_s_ttl_from_the_first() {
         classic_filter(&mut f, listener, &code);
         version_option(&mut f, listener, v6, [(0, 21), (41, 73)], 200);
         let client = connect(&mut f, 200);
-        assert_eq!(readable(&mut f, listener), 1, "{v6}");
+        assert_eq!(readable(&mut f, listener), 0x41, "{v6}");
         assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
     }
 }
@@ -7993,6 +8010,43 @@ fn sockets_sharing_a_port_share_its_connections_and_datagrams() {
     assert_eq!(f.ret(44, [peer, DATA, 1, 0, DATA + 0x100, 16]), 1);
     assert_eq!(received(&mut f, c), 1);
 }
+/// What waits in a socket shut for reading is read, then the end. A TCP one
+/// shut both ways fails once bytes come, and the error waits for a read; its
+/// peer, which had its end, reads that alone (`shut-for-reading.c`).
+#[test]
+fn a_socket_shut_for_reading_gives_what_waits() {
+    for (number, kind) in [(53, 1), (53, 5), (288, 1)] {
+        for how in [0, 2] {
+            let mut f = network_fixture(&[]);
+            let [one, other] = if number == 53 {
+                assert_eq!(f.ret(53, [1, kind, 0, DATA + 0x40, 0, 0]), 0);
+                [0x40, 0x44].map(|at| u64::from(read_u32(&f, DATA + at)))
+            } else {
+                let (listener, port) = loopback_listener(&mut f, 4);
+                let client = loopback_client(&mut f, port);
+                [f.ret(43, [listener, 0, 0, 0, 0, 0]), client]
+            };
+            assert_eq!(f.ret(1, [other, DATA, 5, 0, 0, 0]), 5);
+            assert_eq!(f.ret(48, [one, how, 0, 0, 0, 0]), 0);
+            assert_eq!(f.ret(0, [one, DATA + 8, 16, 0, 0, 0]), 5);
+            assert_eq!(f.ret(0, [one, DATA + 8, 16, 0, 0, 0]), 0);
+            if number == 53 {
+                continue;
+            }
+            assert_eq!(f.ret(1, [other, DATA, 3, 0, 0, 0]), 3);
+            let (got, its) = if how == 0 {
+                (3, None)
+            } else {
+                (Errno(104).to_syscall_return(), Some(0))
+            };
+            assert_eq!(f.ret(0, [one, DATA + 8, 16, 0, 0, 0]), got);
+            assert_eq!(f.ret(0, [one, DATA + 8, 16, 0, 0, 0]), 0);
+            if let Some(its) = its {
+                assert_eq!(f.ret(0, [other, DATA + 8, 16, 0, 0, 0]), its);
+            }
+        }
+    }
+}
 #[test]
 fn a_udp_shutdown_ends_reads_and_refuses_sends() {
     let mut f = network_fixture(&[]);
@@ -8006,7 +8060,7 @@ fn a_udp_shutdown_ends_reads_and_refuses_sends() {
         f.ret(48, [a, 0, 0, 0, 0, 0]),
         Errno(107).to_syscall_return()
     );
-    assert_eq!(readable(&mut f, a), 4 | 1 | 0x2000);
+    assert_eq!(readable(&mut f, a), 0x304 | 0x41 | 0x2000);
     // A read that would wait ends with 0; one that would not is EAGAIN.
     assert_eq!(f.ret(0, [a, DATA + 8, 16, 0, 0, 0]), 0);
     assert_eq!(

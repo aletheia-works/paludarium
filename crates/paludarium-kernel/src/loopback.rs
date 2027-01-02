@@ -17,7 +17,7 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use paludarium_host::net::{Driver, Phase, Stream};
 use paludarium_types::Errno;
 use std::hash::DefaultHasher;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 pub(crate) mod segments;
@@ -75,6 +75,8 @@ pub(crate) struct Link {
     /// When each side's end reached the other, on the host's monotonic
     /// clock, or [`NOT_ENDED`].
     ended: [AtomicU64; 2],
+    /// Whether each side's socket is shut for reading.
+    deaf: [AtomicBool; 2],
     /// What each side had written and not sent when its last bytes reached
     /// the other ([`Flows::unsent`]), for its waker, which runs with `flows`
     /// locked.
@@ -242,6 +244,7 @@ impl Link {
             })),
             first: AtomicU8::new(NO_SIDE),
             ended: [AtomicU64::new(NOT_ENDED), AtomicU64::new(NOT_ENDED)],
+            deaf: Default::default(),
             unsent: [AtomicU64::new(0), AtomicU64::new(0)],
             waiting: [AtomicU64::new(0), AtomicU64::new(0)],
             host: Arc::clone(host),
@@ -279,6 +282,10 @@ impl Link {
         server.connected(Some(server_local));
         client.connected(Some(client_local));
         link
+    }
+    /// `side`'s socket is shut for reading ([`Self::pump`]).
+    pub(crate) fn shut_reading(&self, side: usize) {
+        self.deaf[side].store(true, Ordering::SeqCst);
     }
     /// Closes `side` with a reset, as Linux's `tcp_close` sends one for
     /// unread data or a zero linger time, and `inet_csk_listen_stop` for a
@@ -359,7 +366,8 @@ impl Link {
     /// to the other, as far as the other's buffer takes it, and each side's
     /// end after its bytes ([`Flows`]). A side that sends to a closed peer
     /// gets a reset, as Linux's peer answers data after its close
-    /// (`tcp_rcv_state_process`).
+    /// (`tcp_rcv_state_process`), and so does one that sends to a peer shut
+    /// both ways that has not had its end: that one is reset too.
     fn pump(&self) {
         let mut guard = self.ends.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(ends) = guard.as_mut() else { return };
@@ -409,6 +417,10 @@ impl Link {
             }
             loop {
                 let closed = gone(peer);
+                let deaf = !closed
+                    && !ends.ended[from]
+                    && self.deaf[1 - from].load(Ordering::SeqCst)
+                    && peer.readiness().write_closed;
                 // The bytes leave the sender as they count as moved, which
                 // a filter looks at too.
                 let (bytes, at) = {
@@ -416,7 +428,7 @@ impl Link {
                     let Some((len, at)) = flows.arrival(1 - from) else {
                         break;
                     };
-                    let bytes = if closed {
+                    let bytes = if closed || deaf {
                         Vec::new()
                     } else {
                         // Its waker reads what is left unsent.
@@ -426,7 +438,10 @@ impl Link {
                     flows.gave(1 - from, &bytes);
                     (bytes, at)
                 };
-                if closed {
+                if deaf {
+                    peer.fail(ECONNRESET);
+                }
+                if closed || deaf {
                     // The closed side answers with a reset, which ends its
                     // `TIME_WAIT` too.
                     self.first.store(RESET, Ordering::SeqCst);
@@ -441,8 +456,8 @@ impl Link {
                     break;
                 }
                 let len = bytes.len();
-                peer.receive_all_late(bytes, now.saturating_sub(at) * 1000);
                 self.delivered(1 - from, len);
+                peer.receive_all_late(bytes, now.saturating_sub(at) * 1000);
             }
             let ended = self.flows().ended(1 - from);
             if let Some(at) = ended
@@ -817,27 +832,18 @@ impl Link {
     fn urgent(&self) -> MutexGuard<'_, [Urgent; 2]> {
         self.urgent.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    /// `side` queued `count` bytes to send, the last of them urgent with
-    /// `MSG_OOB` (`tcp_mark_urg`).
+    /// `side` queued `count` bytes to send, none of which went yet, the last
+    /// of them urgent with `MSG_OOB` (`tcp_mark_urg`).
     pub(crate) fn wrote(&self, side: usize, count: usize, urgent: Option<u8>) {
-        let to = 1 - side;
-        let arrived = {
-            let mut all = self.urgent();
-            let way = &mut all[to];
-            way.written += count as u64;
-            match urgent {
-                Some(byte) if count > 0 => {
-                    way.sending = Some((way.written - 1, byte));
-                    way.arrive()
-                }
-                _ => false,
-            }
-        };
-        if arrived {
-            (self.notify[to])();
+        let mut all = self.urgent();
+        let way = &mut all[1 - side];
+        way.written += count as u64;
+        if let Some(byte) = urgent {
+            way.sending = Some((way.written - 1, byte));
         }
     }
-    /// `count` more bytes reached `to`.
+    /// `count` more bytes reach `to`, which hears of an urgent one among
+    /// them before it has them (`tcp_urg`, then `tcp_data_queue`).
     fn delivered(&self, to: usize, count: usize) {
         let arrived = {
             let mut all = self.urgent();
@@ -1629,7 +1635,44 @@ pub(crate) fn destination(to: SocketAddr) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use paludarium_host::net::Event;
 
+    /// The reader hears where an urgent byte is before it has the bytes: one
+    /// that runs as they come would read it with them.
+    #[test]
+    fn an_urgent_byte_s_place_is_known_as_its_bytes_come() {
+        let host: Arc<dyn paludarium_host::Host> =
+            Arc::new(paludarium_host::testing::RecordingHost::new());
+        let address = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let (client, server) = (Stream::new(address(80)), Stream::new(address(4000)));
+        let (link, told) = (
+            Arc::new(OnceLock::<Arc<Link>>::new()),
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let of = (Arc::clone(&link), Arc::clone(&told));
+        server.set_waker(Arc::new(move |event| {
+            if let (Event::Received | Event::ReceivedAt(_), Some(link)) = (event, of.0.get()) {
+                of.1.lock().unwrap().push(link.urgent_state(1).2);
+            }
+        }));
+        let joined = Link::join(
+            &client,
+            &server,
+            (address(4000), address(80)),
+            (&host, &Arc::default()),
+            [Arc::new(|| {}), Arc::new(|| {})],
+            (65536, None),
+            ([None, None], [None, None]),
+        );
+        let _ = link.set(Arc::clone(&joined));
+        for (bytes, mark) in [(&b"abX"[..], 2), (b"cY", 4)] {
+            let (n, _) = client
+                .write_ended(bytes, |n| joined.wrote(0, n, bytes.last().copied()))
+                .unwrap();
+            assert_eq!(n, bytes.len());
+            assert_eq!(std::mem::take(&mut *told.lock().unwrap()), [Some(mark)]);
+        }
+    }
     fn binding(address: &str, v6: bool) -> Binding {
         Binding {
             address: address.parse().unwrap(),

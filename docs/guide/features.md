@@ -4237,7 +4237,9 @@ kernel.
   keeping its mount in use.
   `umount2` of it while a file on it is open is `EBUSY`; detached with
   `MNT_DETACH`, it stays for as long as a terminal of it or a file on it is
-  open. A Landlock domain is asked for
+  open: `TIOCGPTPEER` still opens the terminal of a master of it, named from
+  its root (`/0`), and so it does where it was moved to, or covered, whatever
+  is at the place it was mounted. A Landlock domain is asked for
   its terminals where it is mounted, by their names and by `TIOCGPTPEER`
   alike: a rule on `/dev` or on the machine's `/dev/pts` allows nothing in
   it.

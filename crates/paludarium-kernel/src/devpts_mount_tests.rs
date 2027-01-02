@@ -228,19 +228,18 @@ fn a_devpts_in_use_is_busy_and_lives_on_detached() {
     assert_eq!(e.call(UMOUNT2, [at, MNT_DETACH, 0, 0, 0]), 0);
     assert_eq!(e.stat("/b/0"), ENOENT);
     assert_eq!(number(&mut e, b0), 0);
-    // No place shows its devpts: no name for its slave (Linux opens it and
-    // names it `/0`).
-    let peer_of = |e: &mut Env, fd: i64| e.call(IOCTL, [fd as u64, TIOCGPTPEER, RDWR_NOCTTY, 0, 0]);
-    assert_eq!(peer_of(&mut e, b0), ENOENT);
+    // It is still on its devpts, from whose root its slave is named, as it is
+    // itself.
+    assert_eq!(peer(&mut e, b0), "/0");
+    assert_eq!(link(&mut e, &format!("/proc/self/fd/{b0}")), "/ptmx");
     // A new one there is another: the old one's terminal is not in it, and
-    // the old master does not take its slave from it (not compared with
-    // Linux, which opens the slave of a master of the devpts's own `ptmx`).
+    // the old master does not take its slave from it.
     assert_eq!(devpts(&mut e, "/b", ""), 0);
     assert_eq!(e.stat("/b/0"), ENOENT);
     let new = master(&mut e, "/b/ptmx");
     assert_eq!(number(&mut e, new), 0);
     assert_eq!(e.stat("/b/0"), 0);
-    assert_eq!(peer_of(&mut e, b0), ENODEV);
+    assert_eq!(peer(&mut e, b0), "/0");
     assert_eq!(peer(&mut e, new), "/b/0");
     close(&mut e, new);
     close(&mut e, b0);
@@ -355,24 +354,33 @@ fn a_new_devpts_keeps_its_device_and_shows_its_names_while_a_directory_of_it_is_
     }
     assert_eq!(held_device(&mut e, directory), its);
     assert!(e.call(GETDENTS64, [directory as u64, OUT, 0x1000, 0, 0]) > 0);
-    // A walk from it finds no name yet (Linux opens `ptmx` by it): as from
-    // any directory whose mount no path leads to, which is being changed.
-    let name = e.put(2, "ptmx");
-    let a0 = e.call(OPENAT, [directory as u64, name, RDWR_NOCTTY, 0, 0]);
-    assert_eq!(a0, ENOENT);
-    // Nor in another devpts that is mounted there by now.
-    assert_eq!(devpts(&mut e, "/a", "ptmxmode=666"), 0);
-    let other = master(&mut e, "/a/ptmx");
-    for name in ["ptmx", "0"] {
+    // A walk from it finds the names of its own, `ptmx` and then a terminal.
+    let by = |e: &mut Env, name: &str, flags: u64| {
         let name = e.put(2, name);
-        let fd = e.call(OPENAT, [directory as u64, name, O_PATH, 0, 0]);
-        assert_eq!(fd, ENOENT);
+        e.call(OPENAT, [directory as u64, name, flags, 0, 0])
+    };
+    assert_eq!(by(&mut e, "0", O_PATH), ENOENT);
+    let a0 = by(&mut e, "ptmx", RDWR_NOCTTY);
+    assert!(a0 >= 0, "{a0}");
+    // Also with another devpts mounted there by now.
+    assert_eq!(devpts(&mut e, "/a", "ptmxmode=666"), 0);
+    let other = [master(&mut e, "/a/ptmx"), master(&mut e, "/a/ptmx")];
+    for (name, shown) in [("ptmx", "/ptmx"), ("0", "/0")] {
+        let fd = by(&mut e, name, O_PATH);
+        assert_eq!(link(&mut e, &format!("/proc/self/fd/{fd}")), shown);
+        assert_eq!(held_device(&mut e, fd), its);
+        close(&mut e, fd);
     }
+    assert_eq!(by(&mut e, "1", O_PATH), ENOENT);
+    assert_eq!(e.stat("/a/1"), 0);
     let through = format!("/proc/self/fd/{directory}/0");
-    assert_eq!(e.stat(&through), ENOENT);
-    assert_eq!(e.stat("/a/0"), 0);
-    assert_eq!(link(&mut e, &format!("/proc/self/fd/{directory}")), "/a");
-    close(&mut e, other);
+    assert_eq!(e.stat(&through), 0);
+    assert_eq!(link(&mut e, &format!("/proc/self/fd/{directory}")), "/");
+    close(&mut e, a0);
+    assert_eq!(by(&mut e, "0", O_PATH), ENOENT);
+    for fd in other {
+        close(&mut e, fd);
+    }
 }
 
 /// Not compared with Linux: `kernel.pty.max` and `kernel.pty.reserve` are

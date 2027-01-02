@@ -1325,6 +1325,8 @@ mod linux {
         moved_kernel_mounts => ("moved-kernel-mounts", "moved-kernel-mounts", root),
         // The same, of tmpfs mounts, and asks every mount call of an unmounted one.
         moved_mounts => ("moved-mounts", "moved-mounts", root),
+        // Mounts devpts in a mount namespace of its own (CAP_SYS_ADMIN).
+        moved_terminals => ("moved-terminals", "moved-terminals", root),
         // Makes IPC and network namespaces of its own, for the namespace's default limits, and
         // becomes an unprivileged user.
         mqueue_accounts => ("mqueue-accounts", "mqueue", root),

@@ -2121,6 +2121,9 @@ mod linux {
         processes_socket_credentials => ("socket-credentials", "process"),
         processes_socket_flags => ("socket-flags", "process"),
         processes_socket_links => ("socket-links", "socket-links"),
+        // Makes a network namespace, and its last rows run as a user without
+        // CAP_NET_RAW or CAP_NET_ADMIN.
+        processes_socket_marks => ("socket-marks", "socket-marks", root),
         processes_socket_oob => ("socket-oob", "process"),
         processes_socket_options => ("socket-options", "process"),
         // Changes IDs as root.

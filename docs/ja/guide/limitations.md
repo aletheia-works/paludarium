@@ -2388,8 +2388,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **ソケットのオプション**：`setsockopt` は、効き目を再現していないオプションを
   `ENOPROTOOPT` で断ります。Linux は受け付けます。AF_UNIX とインターネット以外の
   ソケットのフィルターと、[機能](./features)に挙げていない IP、IPv6、TCP、UDP のレベルの
-  オプション（`IP_RETOPTS`、`UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO` を除く UDP のものすべてなど）と、
-  `SO_RCVMARK` です。`SO_RCVMARK` は実装中です。`SO_RCVLOWAT` があるのは、ループバックの TCP 接続
+  オプション（`IP_RETOPTS`、`UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO` を除く UDP のものすべてなど）
+  です。`SO_RCVLOWAT` があるのは、ループバックの TCP 接続
   だけです。接続していないソケット、リスナー、ホストが運ぶ接続、UDP のソケットでは、設定も読み出しも
   断ります。`AF_UNSPEC` の `connect` で終えた接続では、値がなくなります。この値のもとでも、
   ブロックする `MSG_PEEK` は待たされず、そこにあるだけを返します。`MSG_WAITALL` と一緒で、初めに何も
@@ -2411,9 +2411,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   データが少ない接続の再送を等間隔にします。`TCP_RTO_MAX_MS`、`TCP_RTO_MIN_US`、
   `TCP_DELACK_MAX_US` は、再送までの時間と確認応答までの時間の限度を決めます。ここでは
   どちらも Linux の既定のままです（実装中です）。`SO_BSDCOMPAT`、`SO_NOFCS`、`TCP_THIN_DUPACK` は、
-  Linux でもこのソケットには何もしません。インターネットのソケットの `SO_MARK` は保持しますが、パケットはそれを
-  運びません。ソケットのフィルターが読むパケットのマーク（`SKF_AD_MARK`）は 0 です。Linux の
-  パケットは、送り手のマークを運びます（`skb->mark`）。`SO_DONTROUTE` のソケットは、IPv4 の
+  Linux でもこのソケットには何もしません。`SO_DONTROUTE` のソケットは、IPv4 の
   経路を、リンクより狭いスコープのものだけから引きます。次の 3 つは実装中です。
   リスナーの応答は、どの経路でも使います。Linux は狭いスコープのものだけを使います
   （`inet_csk_route_req`）。ゲストのネットワークの上で、接続したあとにこれを設定した接続は、
@@ -2431,10 +2429,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `ENETUNREACH` です。
   データグラムの `sendmsg` は、Linux の受け付けるほかの制御メッセージを確かめますが、それ以上の
   ことはしません。`IP_PKTINFO`、`IP_RETOPTS`、`IP_PROTOCOL`、`IPV6_PKTINFO`、`IPV6_FLOWINFO`、
-  拡張ヘッダー（長さだけ）、`SOL_SOCKET` の `SO_MARK` と
-  `SO_PRIORITY` です。TCP のソケットの `sendmsg` も、
-  `SO_MARK` と `SO_PRIORITY` の 2 つを確かめます。`SO_MARK` のメッセージは、オプションと同じく
-  `CAP_NET_RAW` か `CAP_NET_ADMIN` が要り、なければ、長さを確かめる前に `EPERM` です。
+  拡張ヘッダー（長さだけ）です。
   ホストが運ぶ TCP の接続は、
   `IPV6_UNICAST_HOPS` が -1 のとき、セグメントが今通る経路のホップ数の上限を読みます。
   Linux は持っている経路のものを読みます。

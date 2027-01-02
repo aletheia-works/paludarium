@@ -2362,6 +2362,7 @@ impl Network {
                     src: own_mac,
                     dst: there.veth_link(peer_index as i32).0,
                     mtu,
+                    crosses: !core::ptr::eq(&*there, self),
                 };
                 let copies = [(receiver, peer_index, way)];
                 // Where the memory limit has no room for it, its process ends.
@@ -2953,6 +2954,8 @@ struct Cork {
     buffer: Option<InBuffer>,
     /// Its first send's `IPV6_DONTFRAG`.
     dont_fragment: bool,
+    /// The socket's priority and mark as its first send found them.
+    marks: (i32, i32),
 }
 
 impl Cork {
@@ -2984,6 +2987,7 @@ impl Cork {
             dont_route: false,
             buffer: None,
             dont_fragment: false,
+            marks: (0, 0),
         }
     }
 }
@@ -2997,8 +3001,9 @@ enum Step<'a> {
     /// more ([`Cork`]).
     Cork(&'a [u8]),
     /// Sends what waited, which its first send checked and copied: its
-    /// page, how many sends made it, and the size of its segments.
-    Push(&'a [u8], Option<Arc<PageHold>>, u32, u16),
+    /// page, how many sends made it, the size of its segments, and the
+    /// socket's priority and mark then.
+    Push(&'a [u8], Option<Arc<PageHold>>, u32, u16, (i32, i32)),
 }
 /// What a socket counts of its changes itself, together, as each look at an
 /// idle UDP socket reads both.
@@ -3305,6 +3310,8 @@ struct Datagram {
     ttl: u8,
     /// Its type of service, or traffic class.
     tos: u8,
+    /// Its mark and priority ([`arrival::Sent::marks`]).
+    marks: (u32, u32),
     arrival: Arrival,
     bytes: Vec<u8>,
     /// An empty one a peek has seen, which one from `SO_PEEK_OFF` passes.
@@ -3906,6 +3913,9 @@ struct Options {
     pktinfo_device: u32,
     /// `SO_TIMESTAMP`, its kin and `SO_TIMESTAMPING`.
     timestamps: Timestamps,
+    /// `SO_RCVMARK` and `SO_RCVPRIORITY`.
+    receive_mark: bool,
+    receive_priority: bool,
     /// `IP_TTL` (`uc_ttl`) and `IPV6_UNICAST_HOPS` (`hop_limit`): the TTL
     /// and hop limit of what the socket sends to one address, -1 for the
     /// namespace's `ip_default_ttl` and the output device's `hop_limit`.
@@ -3968,6 +3978,10 @@ struct Options {
 const WANT: u8 = 1;
 const DO: u8 = 2;
 impl Options {
+    /// What its packets carry of its own: the priority and the mark.
+    fn marks(&self) -> (u32, u32) {
+        (self.priority as u32, self.mark as u32)
+    }
     /// The receive buffer, and whether the guest set it (`SOCK_RCVBUF_LOCK`).
     fn receive_space(&self) -> (i32, bool) {
         (self.receive_buffer, self.receive_buffer_set)
@@ -4069,6 +4083,8 @@ impl Default for Options {
             multicast_all6: true,
             pktinfo_device: 0,
             timestamps: Timestamps::default(),
+            receive_mark: false,
+            receive_priority: false,
             unicast_ttl: -1,
             unicast_hops: -1,
             min_ttl: 0,
@@ -4747,7 +4763,7 @@ impl InetSocket {
             options.type_of_service as u8,
             None,
             1,
-            options.priority as u32,
+            options.marks(),
             ids,
         );
         // Its packets leave by the device theirs come in on.
@@ -5103,7 +5119,7 @@ impl InetSocket {
         stamped: bool,
         step: &Step<'_>,
     ) {
-        if let Step::Push(_, _, sends, _) = step
+        if let Step::Push(_, _, sends, ..) = step
             && stamped
             && options.timestamps.numbered()
             && control.key.is_none()
@@ -6599,7 +6615,8 @@ impl InetSocket {
             return Ok(0);
         };
         let mut buffer = cork.buffer.take();
-        let step = Step::Push(&cork.control, cork.page.clone(), cork.sends, cork.segment);
+        let page = cork.page.clone();
+        let step = Step::Push(&cork.control, page, cork.sends, cork.segment, cork.marks);
         let sent = self.send_datagram_out(
             (&cork.bytes, false, None),
             (Some(cork.to), None),
@@ -6725,7 +6742,12 @@ impl InetSocket {
         (ids, may_mark, dont_route): ((u32, u32), bool, bool),
         (step, buffer): (Step<'_>, &mut Option<InBuffer>),
     ) -> Result<usize, Errno> {
-        let options = *self.options();
+        let mut options = *self.options();
+        let marks = match &step {
+            Step::Push(.., marks) => *marks,
+            _ => (options.priority, options.mark),
+        };
+        (options.priority, options.mark) = marks;
         let mut stamps = None;
         let mut s = self.lock();
         // Its port comes first, before it has an address
@@ -6795,7 +6817,7 @@ impl InetSocket {
         // that has one goes in a packet as long as any may be
         // (`IP_MAX_MTU`, `IP6_MAX_MTU`), and its device cuts it.
         let segment = match &step {
-            Step::Push(.., segment) => *segment,
+            Step::Push(.., segment, _) => *segment,
             _ => control.segment.unwrap_or(options.udp_segment),
         };
         let carried = |v6: bool, mtu: usize| match (segment, v6) {
@@ -6922,6 +6944,7 @@ impl InetSocket {
                 s.cork = Some(Cork {
                     dont_route,
                     dont_fragment,
+                    marks,
                     buffer: buffer.take(),
                     ..cork
                 });
@@ -7012,6 +7035,7 @@ impl InetSocket {
                     stamps = Some(self.stamp(marks, sent, bytes, link, (index as u32, mtu)));
                 }
                 let peer_index = self.network.peer_index(index);
+                let crosses = self.network.crosses(index);
                 let copies = copies.into_iter().map(|(receiver, own)| {
                     let way = match own {
                         true if on_lo => arrival::Way::Loopback,
@@ -7024,6 +7048,7 @@ impl InetSocket {
                             src: own_mac,
                             dst,
                             mtu,
+                            crosses,
                         },
                     };
                     let iif = if own { index as u32 } else { peer_index };
@@ -7122,6 +7147,7 @@ impl InetSocket {
                 let cork = Cork::new(to, bytes, (raw_control, ids), cork, true);
                 s.cork = Some(Cork {
                     dont_fragment,
+                    marks,
                     buffer: buffer.take(),
                     ..cork
                 });
@@ -7182,6 +7208,7 @@ impl InetSocket {
                 s.cork = Some(Cork {
                     dont_route,
                     dont_fragment,
+                    marks,
                     buffer: buffer.take(),
                     ..cork
                 });
@@ -7293,6 +7320,7 @@ impl InetSocket {
                 s.cork = Some(Cork {
                     dont_route,
                     dont_fragment,
+                    marks,
                     buffer: buffer.take(),
                     ..cork
                 });
@@ -7438,6 +7466,7 @@ impl InetSocket {
             bytes,
             kept,
             segment: sent.segment,
+            marks: sent.marks(way),
             arrival: Arrival {
                 to: sent.to,
                 device: iif,
@@ -7479,6 +7508,7 @@ impl InetSocket {
             seq,
             ttl: sent.ttl,
             tos: if v6 { sent.tclass } else { sent.tos },
+            marks: one.marks,
             arrival: one.arrival,
             came: self.host.clock(paludarium_host::ClockId::Realtime).ok(),
             bytes: one.bytes[..one.kept].to_vec(),
@@ -7525,7 +7555,7 @@ impl InetSocket {
             options.type_of_service as u8,
             id,
             hash,
-            options.priority as u32,
+            options.marks(),
             ids,
         );
         sent.discover = options.mtu_discover;
@@ -7540,8 +7570,9 @@ impl InetSocket {
             sent.tclass = control.tclass.unwrap_or(options.traffic_class);
         } else if let Some(tos) = control.tos {
             sent.tos = tos;
-            sent.priority = tos_priority(i32::from(tos)) as u32;
         }
+        sent.priority = control.priority.unwrap_or(sent.priority);
+        sent.mark = control.mark.unwrap_or(sent.mark);
         sent
     }
     /// The TTL of what this socket sends to one address out through the
@@ -7596,6 +7627,7 @@ impl InetSocket {
                     came: None,
                     ttl: arrival::HOPS,
                     tos: 0,
+                    marks: (0, 0),
                     arrival: Arrival {
                         to: SocketAddr::new(ip, own),
                         device: crate::netdev::LOOPBACK_OIF,
@@ -7671,6 +7703,7 @@ impl InetSocket {
                 came,
                 ttl,
                 tos,
+                marks,
                 arrival,
                 segment,
                 ..
@@ -7733,6 +7766,7 @@ impl InetSocket {
             came,
             ttl,
             tos,
+            marks,
             arrival: Some(arrival),
             segment,
             ..Received::bytes(n)
@@ -8696,7 +8730,7 @@ impl InetSocket {
             options.type_of_service as u8,
             None,
             hash,
-            options.priority as u32,
+            options.marks(),
             ids,
         );
         let theirs = link.sender(1 - side);
@@ -8824,7 +8858,7 @@ impl InetSocket {
             theirs.type_of_service as u8,
             None,
             hash,
-            theirs.priority as u32,
+            theirs.marks(),
             ids,
         );
         sent.discover = DO;
@@ -8921,6 +8955,7 @@ impl InetSocket {
         });
         crate::loopback::Sender {
             priority: options.priority as u32,
+            mark: options.mark as u32,
             tos: options.type_of_service as u8,
             tclass: options.traffic_class,
             ids: (
@@ -8997,6 +9032,7 @@ impl InetSocket {
                     src,
                     dst: there.veth_link(peer as i32).0,
                     mtu,
+                    crosses: !core::ptr::eq(there, &*self.network),
                 }
             }
         };
@@ -9016,7 +9052,7 @@ impl InetSocket {
             options.type_of_service as u8,
             None,
             hash,
-            options.priority as u32,
+            options.marks(),
             ids,
         );
         sent.discover = options.mtu_discover;
@@ -9895,6 +9931,8 @@ struct Received {
     ttl: u8,
     /// A datagram's type of service, or traffic class.
     tos: u8,
+    /// A datagram's mark and priority.
+    marks: (u32, u32),
     /// Where a datagram came.
     arrival: Option<Arrival>,
     /// The size of the segments a datagram taken whole was sent in, else 0.
@@ -9916,6 +9954,7 @@ impl Received {
             came: None,
             ttl: 0,
             tos: 0,
+            marks: (0, 0),
             arrival: None,
             segment: 0,
             peeked: (0, 0),
@@ -11231,6 +11270,14 @@ pub(crate) fn dispatch(
                         flags |= MSG_CTRUNC;
                     }
                 };
+                // `sock_recv_mark` and `sock_recv_priority`.
+                let (mark, priority) = received.marks;
+                if options.receive_mark {
+                    put(1, 36, &mark.to_le_bytes());
+                }
+                if options.receive_priority {
+                    put(1, 12, &priority.to_le_bytes());
+                }
                 // A datagram taken whole says the size of its segments, an
                 // `int`, while the socket has `UDP_GRO` (`udp_cmsg_recv`).
                 if received.segment != 0 && options.udp_gro {
@@ -11494,6 +11541,8 @@ struct Arriving<'a> {
     /// How many of its bytes the receiver's filter keeps.
     kept: usize,
     segment: u16,
+    /// Its mark and priority.
+    marks: (u32, u32),
     arrival: Arrival,
     /// What it takes of the receive buffer, and of the memory limit.
     size: usize,
@@ -12837,6 +12886,10 @@ struct DatagramControl {
     tos: Option<u8>,
     hops: Option<u8>,
     tclass: Option<u8>,
+    /// `SO_MARK`, and `SO_PRIORITY` or the priority of `IP_TOS`, the last
+    /// of the two, in place of the socket's.
+    mark: Option<u32>,
+    priority: Option<u32>,
     /// `SOF_TIMESTAMPING_TX_RECORD_MASK`'s flags of the datagram, in place
     /// of its socket's.
     record: Option<u32>,
@@ -12899,9 +12952,11 @@ impl DatagramControl {
         for (level, kind, data) in messages {
             let size = len(data.len());
             if level == 1 {
-                sock_control(kind, size, may_mark)?;
                 let value = int(data).map(i32::cast_unsigned);
+                sock_control(kind, size, value, may_mark)?;
                 match (kind, value) {
+                    (36, mark) => read.mark = mark,
+                    (12, priority) => read.priority = priority,
                     // `SO_TIMESTAMPING`, either form: only the flags that
                     // ask for stamps of what is sent.
                     (37 | 65, Some(flags)) => {
@@ -12952,6 +13007,7 @@ impl DatagramControl {
                             _ => return Err(Errno::EINVAL),
                         };
                         read.tos = Some(u8::try_from(tos).map_err(|_| Errno::EINVAL)?);
+                        read.priority = Some(tos_priority(tos) as u32);
                     }
                     // `IP_PKTINFO`, an `in_pktinfo`; `IP_RETOPTS`, options;
                     // `IP_PROTOCOL`, 1 to 255.
@@ -13028,8 +13084,9 @@ fn stream_control(control: &[u8], may_mark: bool) -> Result<Option<u32>, Errno> 
             return Err(Errno::EINVAL);
         }
         if level == 1 {
-            sock_control(kind, size, may_mark)?;
             let data = &control[at + CMSG_HEADER..at + size];
+            let value = data.try_into().ok().map(u32::from_le_bytes);
+            sock_control(kind, size, value, may_mark)?;
             match kind {
                 // `SO_TIMESTAMPING`, either form: only the flags that ask
                 // for stamps of what is sent.
@@ -13059,11 +13116,12 @@ fn stream_control(control: &[u8], may_mark: bool) -> Result<Option<u32>, Errno> 
 /// `SCM_TS_OPT_ID`, `SO_PRIORITY` and `SCM_DEVMEM_DMABUF` of a `u32`, and
 /// `SCM_RIGHTS` and `SCM_CREDENTIALS`, which it passes over; `SCM_TXTIME`
 /// needs `SO_TXTIME`, which no socket has here, and another type is
-/// `EINVAL`. Only `SO_TIMESTAMPING` and `SCM_TS_OPT_ID` do more here
-/// ([`DatagramControl`]).
-fn sock_control(kind: i32, size: usize, may_mark: bool) -> Result<(), Errno> {
+/// `EINVAL`. A `SO_PRIORITY` whose `value` is not 0 to 6 needs what a mark
+/// does (`sk_set_prio_allowed`).
+fn sock_control(kind: i32, size: usize, value: Option<u32>, may_mark: bool) -> Result<(), Errno> {
     match kind {
         36 if !may_mark => Err(Errno::EPERM),
+        12 if value.is_some_and(|value| value > 6) && !may_mark => Err(Errno::EPERM),
         36 | 37 | 65 | 81 | 12 | 79 if size == 16 + 4 => Ok(()),
         1 | 2 => Ok(()),
         _ => Err(Errno::EINVAL),
@@ -13776,7 +13834,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
         }
         // `SO_RCVLOWAT` is of a connection of the loopback alone.
         (1, 18) if socket.marked().is_none() => return Err(ENOPROTOOPT),
-        (1, 2 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 15 | 18 | 32 | 33 | 36 | 42 | 62)
+        (1, 2 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 15 | 18 | 32 | 33 | 36 | 42 | 62 | 75 | 82)
         | (6, 1 | 3 | 4 | 5 | 6 | 12 | 18 | 25)
         | (17, 1 | 103 | 104)
         | (0, 1)
@@ -13850,8 +13908,11 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                     if options.mark != value {
                         options.mark = value;
                         socket.drop_route(&mut socket.lock());
+                        socket.joins(&options, &socket.lock());
                     }
                 }
+                (1, 75) => options.receive_mark = value != 0,
+                (1, 82) => options.receive_priority = value != 0,
                 // `SO_DONTROUTE`, which lets the route kept go whatever it
                 // was (`sk_setsockopt`'s `sk_dst_reset`).
                 (1, 5) => {
@@ -14133,6 +14194,8 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (1, 12) => options.priority,
                 (1, 15) => i32::from(options.reuse_port),
                 (1, 36) => options.mark,
+                (1, 75) => i32::from(options.receive_mark),
+                (1, 82) => i32::from(options.receive_priority),
                 (1, 62) => options.device.cast_signed(),
                 (1, 30) => i32::from(socket.lock().listen.is_some()),
                 (1, 44) => i32::from(socket.with_filter(|slot| slot.locked)),
@@ -14852,7 +14915,7 @@ mod tests {
                     label: 0,
                     scope: 0,
                 },
-                sent: arrival::Sent::new(from, to, 0, None, 0, 0, (0, 0)),
+                sent: arrival::Sent::new(from, to, 0, None, 0, (0, 0), (0, 0)),
                 own_mac: [0; 6],
                 mtu: 1500,
                 v6: false,
@@ -15486,6 +15549,7 @@ mod tests {
                     came: None,
                     ttl: 64,
                     tos: 0,
+                    marks: (0, 0),
                     arrival: Arrival {
                         to: SocketAddr::from(([127, 0, 0, 1], 9)),
                         device: 1,

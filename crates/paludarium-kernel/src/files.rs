@@ -1079,24 +1079,31 @@ impl FilesView {
             let last = std::mem::replace(&mut locked().root, new);
             drop(last);
         }
+        // `pivot_root` puts the old root's users on the new root's mount;
+        // a move or an unmount leaves each on the mount it was on.
+        if how == Relocation::Pivot {
+            let on_top = machine.mount_unique(cwd);
+            let mut fs = locked();
+            if fs.on.cwd.is_none() || fs.on.cwd == fs.on.root && fs.cwd == *cwd {
+                fs.on.cwd = on_top;
+            }
+            fs.on.root = root_on;
+        }
         if let Some(holds) = &holds {
-            let hold = caches.hold(&*machine, cwd);
+            // Below what covers it since, on its own mount.
+            let fs = Walks::new(Arc::clone(&machine));
+            let on = locked().on.cwd;
+            let covered = on.and_then(|on| fs.covered(on, cwd));
+            let hold = match &covered {
+                Some(place) => caches.hold(&*fs.at(place), cwd),
+                None => caches.hold(&*machine, cwd),
+            };
             let mut holds = holds.lock().unwrap_or_else(PoisonError::into_inner);
             let last = std::mem::replace(&mut holds.home, hold);
             drop(holds);
             drop(last);
         }
-        let was = std::mem::replace(&mut locked().cwd, cwd.to_vec());
-        // `pivot_root` puts the old root's users on the new root's mount;
-        // a move or an unmount leaves each on the mount it was on.
-        if how == Relocation::Pivot {
-            let on_cwd = (was != cwd).then(|| machine.mount_unique(cwd));
-            let mut fs = locked();
-            fs.on.root = root_on;
-            if let Some(on_cwd) = on_cwd {
-                fs.on.cwd = on_cwd;
-            }
-        }
+        locked().cwd = cwd.to_vec();
     }
 }
 impl Files {
@@ -1121,7 +1128,9 @@ impl Files {
             let mounts = there.mounts().into_iter();
             mounts.map(|mount| (mount.unique, mount.path)).collect()
         };
-        let before = (how == Relocation::Move).then(points);
+        let before = (how != Relocation::Detach).then(points);
+        // The root that `pivot_root` takes away, whose users go to the new one.
+        let old_root = (how == Relocation::Pivot).then(|| (self.root(), self.view().on_mounts().0));
         let mut placed = place(&users.paths, &users.on)?;
         // A move takes along those on a mount that moves, whatever is on top
         // of the directory each is in.
@@ -1129,7 +1138,9 @@ impl Files {
             let now = points();
             let known = users.paths.iter().zip(&users.on).zip(&mut placed);
             for ((path, on), placed) in known {
+                let leaves = |(root, mount): &(Vec<u8>, _)| root == path && mount == on;
                 if let Some(on) = on
+                    && !old_root.as_ref().is_some_and(leaves)
                     && let (Some(was), Some(now)) = (before.get(on), now.get(on))
                     && let Some(rest) = below(path, was.trim_suffix(b"/"))
                 {
@@ -5121,8 +5132,7 @@ fn place_at(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result<Rou
         if dir as i32 == -100 {
             return place_at(c, dir, b".".to_vec(), false);
         }
-        let d = *c.files.starting_descriptor(dir)?;
-        return place_at(c, (-100i32) as u64, d.shown.unwrap_or(d.path), false);
+        return Ok(own_place_of(c, *c.files.starting_descriptor(dir)?));
     }
     let p = lookup_mount(c, dir, raw, follow)?;
     Ok(match followed(c, &p, follow)? {
@@ -5422,13 +5432,18 @@ pub(crate) fn mount_at(
     if !shows_its_devpts(c.files, &d) {
         return Err(Errno::ENOENT);
     }
+    // No walk leads there: not from a root of the process's own, which may not hold
+    // it, as it does not hold a detached tree.
+    mount_place(c, own_place_of(c, d), false)
+}
+/// Where the file of `d` is for a call that takes the descriptor itself: at the
+/// place it was opened through, below what covers it since on its mount.
+fn own_place_of(c: &Context<'_>, d: Descriptor) -> Route {
     let text = d.shown.clone().unwrap_or_else(|| d.path.clone());
-    // Below what covers it since, by where it is on its mount.
-    let below = descriptor_place(c.files, d).ok().flatten();
-    if let Some(place) = below.filter(Route::keeps_start) {
-        return mount_place(c, place, false);
-    }
-    mount_path_in(c, (-100i32) as u64, text, false)
+    let place = descriptor_place(c.files, d).ok().flatten();
+    place
+        .filter(Route::keeps_start)
+        .unwrap_or_else(|| Route::from_root(text))
 }
 /// Whether the file of descriptor `fd` is on one of the kernel's internal
 /// mounts ([`Internal`]), which are in no mount namespace: a pipe, a memfd or

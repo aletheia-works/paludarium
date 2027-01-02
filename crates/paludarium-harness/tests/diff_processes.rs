@@ -997,6 +997,7 @@ mod linux {
         // Mounts file systems in a mount namespace of its own (CAP_SYS_ADMIN).
         covered_calls => ("covered-calls", "covered-calls", root),
         // And takes a root (CAP_SYS_CHROOT).
+        covered_mounts => ("covered-mounts", "covered-mounts", root),
         covered_places => ("covered-places", "covered-places", root),
         covered_restricted => ("covered-restricted", "covered-restricted", root),
         // `Mems_allowed` is as wide as the machine's nodes only in master

@@ -2557,13 +2557,7 @@ still follow 7.0 and are moving to master
   implemented. From a working directory outside of the process's root, a path
   that goes on after a link of `/proc` to a file outside of it too (`fd/3/.`)
   is `ENOENT`, where Linux finds the file, and `UMOUNT_NOFOLLOW` with a slash
-  after the link (`fd/3/`) still takes the link itself. From a directory that a
-  mount covers, as the working directory, by its descriptor or after a link of
-  `/proc` to it, these calls take the names of the covering mount, where
-  Linux's are the directory's; so a program that a mount covers is not bound
-  by its `exe` link, nor is what `open_tree` copied by it attached (both
-  `ENOENT`), where Linux does both.
-  Where the mount is on the program itself, both take the file that covers it.
+  after the link (`fd/3/`) still takes the link itself.
   `open_tree` of an `exe` link itself (`AT_SYMLINK_NOFOLLOW` with
   `OPEN_TREE_CLONE`) is `EOPNOTSUPP` in the kernel's own `/proc`, where Linux
   copies the mount of `/proc`. By a path without a link of `/proc`, `.` and

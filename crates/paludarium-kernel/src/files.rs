@@ -2616,7 +2616,19 @@ impl Files {
             enter_view(&at);
         }
         reach_through(&at);
-        Some((Route::from_root(at.file), at.place))
+        // One that is not the kernel's, as a directory root made in `/dev`, below
+        // what covers it since.
+        let (start, _) = p.parted();
+        let kept = (start.starts_on() == Some(at.unique) && at.file == at.place)
+            .then(|| below(&at.place, &start).map(|rest| rest.trim_prefix(b"/").to_vec()))
+            .flatten()
+            .filter(|_| !Generated::of(&at.file).kernels());
+        let file = match kept {
+            Some(rest) if rest.is_empty() => start,
+            Some(rest) => start.join(&rest),
+            None => Route::from_root(at.file),
+        };
+        Some((file, at.place))
     }
     /// The mount flags ([`paludarium_vfs::mount_flags`]) of the mount the
     /// running call reached the kernel's `file` through, and whether it is
@@ -11501,7 +11513,7 @@ fn looked_statfs(
         c.files.fs().statfs(p)?
     })
 }
-/// The ID of the mount holding `path`, a file (or a symbolic link itself, as
+/// The ID of the mount holding `place`, a file (or a symbolic link itself, as
 /// its `mode` tells) whose device is `device`, as
 /// `/proc/self/mountinfo` numbers it: `held`, that of the mount an open file
 /// is held on, where it knows it; else by the path while it is still on that
@@ -11514,10 +11526,10 @@ pub(crate) fn mount_id(
     c: &Context<'_>,
     device: u64,
     mode: u32,
-    path: &[u8],
+    place: &Route,
     held: Option<u64>,
 ) -> u64 {
-    mount_id_in(&**c.files.fs().whole(), device, mode, path, held)
+    mount_id_in(&*c.files.fs().at(place), device, mode, place, held)
 }
 /// The unique ID (`mnt_id_unique`) of the mount numbered `id`, as
 /// `statmount` and `listmount` give it; for an internal file system's,

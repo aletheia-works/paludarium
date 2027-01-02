@@ -656,3 +656,75 @@ fn two_names_from_covered_directories_are_their_own() {
         assert_eq!(size(&mut e, other, "linked"), 0);
     }
 }
+
+/// A name below a cover is on the mount below it, also where both show the same
+/// directory and so the same files: `statx` gives the mount's ID, by the working
+/// directory, by its descriptor and past a link of `/proc`.
+#[test]
+fn a_name_below_a_cover_is_on_the_mount_below() {
+    fn on_mount(e: &mut Env, dir: u64, path: &str) -> u64 {
+        let path = e.put(0, path);
+        // AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW, STATX_MNT_ID.
+        assert_eq!(e.call(332, [dir, path, 0x1100, 0x1000, OUT]), 0);
+        e.m.read_u64(GuestAddr(OUT + 144)).unwrap()
+    }
+    for at in ["/tmp/t", "/dev/t"] {
+        let mut e = Env::new();
+        let dir = format!("{at}/dir");
+        for path in [at, &dir, &format!("{dir}/sub")] {
+            assert_eq!(on(&mut e, 83, path), 0);
+        }
+        make(&mut e, &format!("{dir}/name"), "name");
+        assert_eq!(on(&mut e, 80, &dir), 0);
+        let fd = open(&mut e, CWD, ".", DIRECTORY) as u64;
+        let below = on_mount(&mut e, CWD, &dir);
+        mount(&mut e, &dir, &dir);
+        let cover = on_mount(&mut e, CWD, &dir);
+        assert_ne!(below, cover, "{at}");
+        for (path, expected) in [
+            ("", below),
+            (".", below),
+            ("sub", below),
+            ("name", below),
+            ("..", below),
+            ("sub/..", cover),
+            ("sub/../name", cover),
+            ("../dir/name", cover),
+        ] {
+            let by_link = format!("/proc/self/fd/{fd}/{path}");
+            for (dir, path) in [(CWD, path), (fd, path), (CWD, &by_link)] {
+                assert_eq!(
+                    on_mount(&mut e, dir, path),
+                    expected,
+                    "{at}: {path} from {dir}"
+                );
+            }
+        }
+    }
+}
+
+/// A mount in the directory from before is covered with it: names are looked up
+/// in it from its own descriptor and from it as the working directory, though
+/// nothing is mounted at its path on the cover.
+#[test]
+fn a_mount_in_a_covered_directory_is_covered_with_it() {
+    for bind in [false, true] {
+        let (mut e, dir) = uncovered();
+        mount(&mut e, "", "/tmp/t/dir/sub");
+        make(&mut e, "/tmp/t/dir/sub/inside", "in");
+        let inner = open(&mut e, CWD, "/tmp/t/dir/sub", DIRECTORY) as u64;
+        let from = if bind { "/tmp/t/other" } else { "" };
+        mount(&mut e, from, "/tmp/t/dir");
+        assert_eq!(size(&mut e, dir, "sub/inside"), 2, "{bind}");
+        assert_eq!(size(&mut e, inner, "inside"), 2, "{bind}");
+        assert_eq!(opened_size(&mut e, inner, "inside"), 2, "{bind}");
+        assert_eq!(size(&mut e, inner, "name"), ENOENT, "{bind}");
+        let empty = e.put(0, "");
+        assert_eq!(e.call(81, [inner, 0, 0, 0, 0]), 0);
+        assert_eq!(size(&mut e, CWD, "inside"), 2, "{bind}");
+        assert_eq!(size(&mut e, CWD, "../sub/inside"), ENOENT, "{bind}");
+        assert_eq!(e.call(262, [CWD, empty, OUT, 0x1000, 0]), 0);
+        make(&mut e, "made", "here");
+        assert_eq!(size(&mut e, dir, "sub/made"), 4, "{bind}");
+    }
+}

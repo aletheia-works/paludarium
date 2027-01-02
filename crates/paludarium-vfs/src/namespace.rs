@@ -6013,18 +6013,17 @@ impl FileSystem for NamespacedFs {
         };
         Some(HeldMount(Arc::clone(token) as Arc<dyn Pinned>))
     }
-    /// By the paths that the mounts are at: another one covers the place if it
-    /// is at it or at a directory above it that is on this mount.
+    /// By the paths that the mounts are at: another one may cover the place if it
+    /// is at it or at a directory above it, and this one is not on it.
     fn covered(&self, on: u64, place: &[u8]) -> Option<HeldMount> {
         if self.fast() {
             return None;
         }
         let entries = self.table.snapshot();
         let held = (entries.iter()).find(|e| e.token.unique == on && within(place, &e.point))?;
-        let over = |e: &Entry| {
-            e.token.unique != on && e.point.len() >= held.point.len() && within(place, &e.point)
-        };
-        if !entries.iter().any(over) {
+        let parent = |e: &Entry| Self::by_id(&entries, e.parent).filter(|up| up.id() != e.id());
+        let carries = |id| std::iter::successors(Some(held), |e| parent(e)).any(|e| e.id() == id);
+        if !(entries.iter()).any(|e| within(place, &e.point) && !carries(e.id())) {
             return None;
         }
         let loc = crate::keeping_expiry(|| self.locate(&entries, place, true));

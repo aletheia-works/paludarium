@@ -161,6 +161,11 @@ impl Route {
     pub fn keeps_start(&self) -> bool {
         matches!(self.start, Start::Mount { .. })
     }
+    /// The unique ID of the mount the walk starts on, if not at the root.
+    #[must_use]
+    pub fn starts_on(&self) -> Option<u64> {
+        self.start().map(|(on, _)| on.unique())
+    }
     /// The mount the walk starts on and its directory there, if not at the
     /// root.
     pub(crate) fn start(&self) -> Option<(&HeldMount, &[u8])> {

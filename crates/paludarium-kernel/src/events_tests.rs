@@ -5887,12 +5887,11 @@ fn a_source_a_connection_took_is_not_one_the_guest_bound() {
     assert_eq!(f.ret(45, [receiver, DATA + 0x1000, 8, 0x40, 0, 0]), 2);
 }
 /// Sockets bound, with no option, to an address that is then taken away
-/// are not sockets bound elsewhere: they send, connect and push a datagram
-/// that waited as they did before there were such sockets. Linux 7.4
-/// answers `ENETUNREACH` to the `sendto` and to both connects, so that the
-/// send after the UDP one is `EDESTADDRREQ` there; the push is not compared.
+/// have no source to send from: a datagram and a connection are
+/// `ENETUNREACH`, a connected socket's too, but for a datagram that waited,
+/// whose route was found before. With the address back they go again.
 #[test]
-fn a_socket_whose_address_is_taken_away_is_as_before() {
+fn a_socket_whose_address_is_taken_away_reaches_nobody_until_it_is_back() {
     let mut f = network_fixture(&[]);
     assert_eq!(f.ret(272, [0x4000_0000, 0, 0, 0, 0, 0]), 0);
     let request = |f: &mut Fixture, kind: u16, flags: u16, payload: &[u8]| {
@@ -5921,28 +5920,43 @@ fn a_socket_whose_address_is_taken_away_is_as_before() {
     request(&mut f, 20, 0x405, &address);
     let udp = f.ret(41, [2, 2, 0, 0, 0, 0]);
     let waits = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    let joined = f.ret(41, [2, 2, 0, 0, 0, 0]);
     let tcp = f.ret(41, [2, 1 | 0o4000, 0, 0, 0, 0]);
-    for socket in [udp, waits, tcp] {
+    for socket in [udp, waits, joined, tcp] {
         inet_address(&f, DATA + 0x100, there, 0);
         assert_eq!(f.ret(49, [socket, DATA + 0x100, 16, 0, 0, 0]), 0);
     }
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+    assert_eq!(f.ret(42, [joined, DATA + 0x100, 16, 0, 0, 0]), 0);
     // `MSG_MORE`: the datagram waits while the address goes.
     inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
     assert_eq!(f.ret(44, [waits, DATA, 1, 0x8000, DATA + 0x100, 16]), 1);
     request(&mut f, 21, 5, &address);
     inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
     let sent = f.ret(44, [udp, DATA, 1, 0, DATA + 0x100, 16]);
+    let on = f.ret(44, [joined, DATA, 1, 0, 0, 0]);
     let connected = f.ret(42, [udp, DATA + 0x100, 16, 0, 0, 0]);
     let then = f.ret(44, [udp, DATA, 1, 0, 0, 0]);
     let pushed = f.ret(44, [waits, DATA, 2, 0, DATA + 0x100, 16]);
+    let taken = [0; 2].map(|_| f.ret(45, [receiver, DATA + 0x400, 64, 0x40, 0, 0]) as i64);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], listens);
+    let stream = f.ret(42, [tcp, DATA + 0x100, 16, 0, 0, 0]);
+    let heard = readable(&mut f, listener) & 1;
+    let rows = [sent, on, connected, then, pushed, stream].map(|r| r as i64);
+    let gone = [-101, -101, -101, -89, 2, -101];
+    assert_eq!((rows, taken, heard), (gone, [3, -11], 0));
+    request(&mut f, 20, 0x405, &address);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+    let sent = f.ret(44, [udp, DATA, 1, 0, DATA + 0x100, 16]);
+    let on = f.ret(44, [joined, DATA, 1, 0, 0, 0]);
     let taken = [0; 3].map(|_| f.ret(45, [receiver, DATA + 0x400, 64, 0x40, 0, 0]) as i64);
     inet_address(&f, DATA + 0x100, [127, 0, 0, 1], listens);
     let stream = f.ret(42, [tcp, DATA + 0x100, 16, 0, 0, 0]);
     let heard = readable(&mut f, listener) & 1;
-    let rows = [sent, connected, then, pushed, stream].map(|r| r as i64);
-    assert_eq!((rows, taken, heard), ([1, 0, 1, 2, -115], [1, 1, 3], 1));
+    let rows = [sent, on, stream].map(|r| r as i64);
+    assert_eq!((rows, taken, heard), ([1, 1, -115], [1, 1, -11], 1));
 }
-/// The same at a veth end. An IPv6 socket whose address is taken away
+/// What changes nothing at a veth end. An IPv6 socket whose address is taken away
 /// sends to the peer whatever IPv4's `ip_nonlocal_bind` says, and a TCP
 /// socket bound to a subnet's broadcast address connects after two
 /// disconnects and the subnet's end.
@@ -7787,6 +7801,12 @@ fn a_udp_connect_off_the_loopback_takes_the_route_source() {
     let name = name_of(&mut f, 51, u);
     assert_eq!(&name[4..8], &[10, 0, 2, 15]);
     let port = u16::from_be_bytes([name[2], name[3]]);
+    // It keeps that address as it connects again, there and here.
+    for to in [[192, 0, 2, 1], [192, 0, 2, 1], [127, 0, 0, 1]] {
+        inet_address(&f, DATA + 0x100, to, 9);
+        assert_eq!(f.ret(42, [u, DATA + 0x100, 16, 0, 0, 0]), 0, "{to:?}");
+        assert_eq!(name_of(&mut f, 51, u), name);
+    }
     // The port is held on that address only: the loopback's is free, every
     // address is not.
     let bind_on = |f: &mut Fixture, ip: [u8; 4]| {

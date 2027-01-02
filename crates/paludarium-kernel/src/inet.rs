@@ -3077,6 +3077,9 @@ struct State {
     /// nothing once the socket holds another address
     /// ([`State::taken_absent`]).
     absent: Option<IpAddr>,
+    /// The host's address a connection off the loopback gave the socket,
+    /// which the namespace need not have, until a disconnect.
+    hosts: Option<IpAddr>,
     /// The address a disconnect kept without its port, which the next
     /// automatic bind takes.
     address: Option<IpAddr>,
@@ -3810,6 +3813,12 @@ impl State {
         let ip = self.absent?;
         let held = self.bound.map(|bound| bound.ip()).or(self.address);
         (held.map(plain) == Some(ip)).then_some(ip)
+    }
+    /// Whether its source is its route's or the host's, not one that its
+    /// namespace has to have.
+    fn routed_source(&self) -> bool {
+        let hosts = self.hosts.is_some() && self.hosts == self.bound.map(|b| b.ip());
+        self.device_source || hosts
     }
     /// The source a route from this socket is looked up with: the address
     /// it is bound to, unless that is one it sends from the route's source
@@ -5855,11 +5864,13 @@ impl InetSocket {
                     if plain_to.is_ipv4()
                         && let Some(bound) = s.bound
                     {
-                        self.checked_source(bound, s.taken_absent().is_some(), &options)?;
+                        self.checked_source(bound, s.routed_source(), &options)?;
                     } else if plain_to.is_ipv4()
                         && !options.transparent
-                        && matches!(s.taken_absent(), Some(IpAddr::V4(_)))
-                        && self.bound_elsewhere(&s)
+                        && !s.device_source
+                        && let Some(ip) = s.address.map(plain).filter(IpAddr::is_ipv4)
+                        && !ip.is_unspecified()
+                        && self.elsewhere(Some(ip))
                     {
                         // The address a disconnect kept without its port
                         // is the source as well.
@@ -6257,7 +6268,7 @@ impl InetSocket {
     ) -> Result<u64, Errno> {
         let to = SocketAddr::new(plain(address.ip()), address.port());
         if to.is_ipv4() {
-            self.checked_source(bound, s.taken_absent().is_some(), options)?;
+            self.checked_source(bound, s.routed_source(), options)?;
         }
         // Bound to a broadcast or multicast address, the socket keeps it as
         // its name, which takes the datagrams (`__ip4_datagram_connect`
@@ -6345,7 +6356,10 @@ impl InetSocket {
                 } else {
                     None
                 };
-                let from = route.map_or(bound, |ip| SocketAddr::new(plain(ip), bound.port()));
+                let route = route.map(plain);
+                // One that an earlier connection gave stays the socket's.
+                s.hosts = route.or(s.hosts);
+                let from = route.map_or(bound, |ip| SocketAddr::new(ip, bound.port()));
                 self.ports().connect(&self.this, from, Some(to));
                 s.bound = Some(from);
                 s.peer = Some(address);
@@ -6364,22 +6378,23 @@ impl InetSocket {
     /// broadcast address and a group are `EINVAL`, and a subnet's
     /// broadcast address, which no device has, `ENETUNREACH`. So is any
     /// other address the namespace does not have, of an IPv4 socket too,
-    /// unless it is transparent (`FLOWI_FLAG_ANYSRC`): only for one that
-    /// `bind` took `absent` ([`State::taken_absent`]), so that every other
-    /// socket is checked as before.
+    /// unless it is transparent (`FLOWI_FLAG_ANYSRC`), whether it was there
+    /// as `bind` took it or not: but for a socket `routed` already, or whose
+    /// source is the route's.
     fn checked_source(
         &self,
         bound: SocketAddr,
-        absent: bool,
+        routed: bool,
         options: &Options,
     ) -> Result<(), Errno> {
         let IpAddr::V4(ip) = bound.ip() else {
             return Ok(());
         };
-        // Only of an address `bind` took absent. One that is here by now
-        // is one look, with no clock read: one whose time is over counts
-        // until the route's lookup, which comes next, takes it away.
-        let checked = absent && !options.transparent;
+        // One that is here is one look, with no clock read: one whose time is
+        // over counts until the route's lookup, which comes next, takes it
+        // away.
+        let named = !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast();
+        let checked = named && !routed && !options.transparent;
         if checked && !self.network.addresses().is_local4(ip) {
             let now = self.now();
             let here = self.network.addresses_at(now).is_local4(ip);
@@ -6824,10 +6839,16 @@ impl InetSocket {
             && bytes.len() <= 65_535
             && let Some(bound) = s.bound
         {
-            // One sent as connected goes by the route `connect` found, though
-            // the socket is no longer transparent. One that waited is
-            // checked as it is pushed, as any other is.
-            self.checked_source(bound, !connected && s.taken_absent().is_some(), &options)?;
+            // One sent as connected from an address that was never here goes
+            // by the route `connect` found, though the socket is no longer
+            // transparent, and one that waited is checked as it is pushed. An
+            // address that goes takes a connected socket's route with it, but
+            // not that of a datagram that waits.
+            let routed = match s.taken_absent() {
+                Some(_) => connected,
+                None => s.routed_source() || matches!(step, Step::Push(..)),
+            };
+            self.checked_source(bound, routed, &options)?;
         }
         // Then sendmsg's control messages, by the destination's family
         // (`udp_sendmsg`, `udpv6_sendmsg`).
@@ -9825,8 +9846,10 @@ impl InetSocket {
     fn keep_locked(&self, s: &mut State, old: &State) {
         // Carried as it is: it says nothing of another address.
         s.absent = old.absent;
+        s.hosts = None;
         let Some(bound) = old.bound else {
             s.address = old.address;
+            s.device_source = old.device_source;
             return;
         };
         let ip = if old.address_locked {

@@ -763,11 +763,10 @@ still follow 7.0 and are moving to master
     bound to an address that is here, while any device has it, and counts
     as bound to one that is not once none does. Neither is compared with
     Linux.
-  - A socket bound to an address that was there and is then taken away
-    from the namespace goes on as if it were there: it sends and connects from it
-    on the loopback. Linux 7.4 answers `ENETUNREACH` to an IPv4 socket's
-    `sendto`, a UDP one's `connect` and a TCP one's, each with no option
-    set. A transparent socket and an IPv6 one are not compared.
+  - An IPv6 socket bound to an address that is then taken away from the
+    namespace goes on as if it were there, which is not compared with
+    Linux. So does a TCP connection made before, of IPv4 too, where Linux
+    keeps what each side writes until the address is back.
   - A UDP socket reaches the DNS stub and the guest's own sockets on the
     loopback; a datagram to any other address is `ENETUNREACH`. One
     connected elsewhere to a peer the policy does not allow, or in

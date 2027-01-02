@@ -5125,7 +5125,9 @@ kernel.
     address keeps it as its IPv4 source (`__inet6_bind`), so its routes to
     IPv4 fail: `EINVAL` from a group or the limited broadcast address,
     `ENETUNREACH` from a subnet's, for UDP's `sendto` and `connect` and
-    TCP's `connect`. A group or the
+    TCP's `connect`. So do those of an IPv4 address taken away from the
+    namespace since the `bind`, a connected UDP socket's `send` too, until
+    it is back, but for an `IP_TRANSPARENT` socket. A group or the
     limited broadcast address from a socket bound to an end's address, or
     to `lo`'s while it is up, needs no route: it goes out through that
     device (`ip_route_output_key_hash_rcu`).

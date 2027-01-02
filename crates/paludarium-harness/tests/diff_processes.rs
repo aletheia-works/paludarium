@@ -1505,6 +1505,8 @@ mod linux {
         processes_anon_reopen => ("anon-reopen", "process"),
         processes_anon_thp_placement => ("anon-thp-placement", "process"),
         processes_arch_base_bounds => ("arch-base-bounds", "arch-base-bounds"),
+        // Becomes another user.
+        processes_argument_order => ("argument-order", "process", root),
         processes_autoreap => ("autoreap", "process"),
         processes_beneath => ("beneath", "process"),
         processes_binds => ("binds", "process"),

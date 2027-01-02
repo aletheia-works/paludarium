@@ -2258,8 +2258,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
 
 - 保護キーは、保護キーのない CPU での Linux と同じ答えを返します。仮想 CPU はそういう CPU
   です（`CPUID` は PKU を報告しません）。キーは、既定のキー 0 も含めて一つも割り当てられて
-  いません。`pkey_alloc` は `ENOSPC` で、フラグや `PKEY_DISABLE_ACCESS` と
-  `PKEY_DISABLE_WRITE` 以外の権利には `EINVAL` です。`pkey_free` は `EINVAL` です。
+  いません。`pkey_alloc` は、引数が何であっても `EINVAL` です
+  （`arch_set_user_pkey_access`）。`pkey_free` も `EINVAL` です。
   `pkey_mprotect` はキーが `-1` なら `mprotect` と同じで、それ以外のキーは、Linux が先に
   行う確認のあとで `EINVAL` です（空の範囲は成功し、あふれる範囲は `ENOMEM` です）。
 

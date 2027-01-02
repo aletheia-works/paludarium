@@ -7686,7 +7686,7 @@ mod pkeys {
         assert_eq!(f.ret(330, &[0, 4]), einval);
         assert_eq!(f.ret(330, &[0, 1 << 32]), einval);
         for rights in 0..4 {
-            assert_eq!(f.ret(330, &[0, rights]), errno(Errno::ENOSPC));
+            assert_eq!(f.ret(330, &[0, rights]), einval);
         }
     }
 

@@ -109,10 +109,15 @@ pub(crate) fn ioctl(
 /// The timer file `fd` names: EBADF for no descriptor, EINVAL for another file.
 fn timer(c: &Context<'_>, fd: u64) -> Result<Arc<dyn FileHandle>, Errno> {
     let file = c.files.descriptor(fd)?.file;
-    file.as_any()
-        .is_some_and(|any| any.is::<TimerFile>())
-        .then_some(file)
-        .ok_or(Errno::EINVAL)
+    if file.as_any().is_some_and(|any| any.is::<TimerFile>()) {
+        return Ok(file);
+    }
+    // One held with `O_PATH` is none for `fdget`.
+    Err(if file.flags() & crate::files::O_PATH != 0 {
+        Errno::EBADF
+    } else {
+        Errno::EINVAL
+    })
 }
 
 fn as_timer(file: &Arc<dyn FileHandle>) -> &TimerFile {

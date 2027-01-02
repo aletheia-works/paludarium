@@ -1694,7 +1694,7 @@ still follow 7.0 and are moving to master
   no time slice extension: `RSEQ_FLAG_SLICE_EXT_DEFAULT_ON` gives `EINVAL`
   and `rseq_slice_yield` gives `ENOSYS`, as on a Linux built without it.
 - **Protection keys**: the virtual CPU has none (`CPUID` reports no PKU), so
-  `pkey_alloc` gives `ENOSPC` as Linux does on such a CPU, and programs carry
+  `pkey_alloc` gives `EINVAL` as Linux does on such a CPU, and programs carry
   on without them. `RDPKRU` and `WRPKRU` stop a program with `SIGILL`, as on
   such a CPU.
 - **Segment registers, in part**: `lfs`, `lgs` and `lss`, `lar`, `lsl`,

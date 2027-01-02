@@ -4475,7 +4475,12 @@ impl Kernel {
             308 => self.setns(thread, mem, a),
             // prlimit64, getrlimit, setrlimit
             302 => self.prlimit(thread, mem, a[0], a[1], a[2], a[3]),
-            97 => self.prlimit(thread, mem, 0, a[0], 0, a[1]),
+            97 => match self.prlimit(thread, mem, 0, a[0], 0, a[1]) {
+                // Which writes it there whatever it is.
+                Ok(_) if a[1] == 0 => Err(Errno::EFAULT),
+                result => result,
+            },
+            160 if a[1] == 0 => Err(Errno::EFAULT),
             160 => self.prlimit(thread, mem, 0, a[0], a[1], 0),
             62 => self
                 .processes

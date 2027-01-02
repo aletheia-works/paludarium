@@ -7698,7 +7698,7 @@ fn copy_bytes(
 /// keeps the size, `FALLOC_FL_PUNCH_HOLE` frees the pages it covers, and the
 /// other modes give `EOPNOTSUPP`.
 fn fallocate(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
-    let d = c.files.descriptor(a[0])?;
+    let d = opened_descriptor(c, a[0])?;
     fallocate_open(c, &d, a[1] as u32, (a[2] as i64, a[3] as i64))
 }
 /// `vfs_fallocate` of the range from `offset` of `len` bytes.
@@ -7933,11 +7933,8 @@ fn cachestat(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
 /// `copy_file_range(fd_in, off_in, fd_out, off_out, len, flags)`, with the
 /// checks of Linux's generic_copy_file_checks and rw_verify_area in order.
 fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
-    if a[5] != 0 {
-        return Err(Errno::EINVAL);
-    }
-    let input = c.files.descriptor(a[0])?;
-    let output = c.files.descriptor(a[2])?;
+    let input = opened_descriptor(c, a[0])?;
+    let output = opened_descriptor(c, a[2])?;
     // A file without a position (a pipe) is at 0, and fails as no regular file.
     let from = match offset_argument(c, a[1])? {
         Some(offset) => offset,
@@ -7947,6 +7944,9 @@ fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         Some(offset) => offset,
         None => output.file.seek(0, 1).unwrap_or(0),
     };
+    if a[5] as u32 != 0 {
+        return Err(Errno::EINVAL);
+    }
     let copied = copy_range(c, (&input, from), (&output, to), a[4], true)?;
     if copied == 0 {
         return Ok(0);
@@ -10452,18 +10452,19 @@ fn walked_cwd_stat(
 /// do_statx and vfs_statx. As since Linux 6.11, a null path with
 /// AT_EMPTY_PATH names the descriptor like an empty one.
 fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
-    let (dir, flags, mask, out) = (a[0], a[2], a[3] as u32, a[4]);
-    let raw = if a[1] == 0 && flags & AT_EMPTY_PATH != 0 {
-        Vec::new()
-    } else {
-        path(c, a[1])?
-    };
+    let (dir, flags, mask, out) = (a[0], u64::from(a[2] as u32), a[3] as u32, a[4]);
     if mask & 0x8000_0000 != 0 || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE {
         return Err(Errno::EINVAL);
     }
     if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE) != 0 {
         return Err(Errno::EINVAL);
     }
+    // What is wrong with the path is told as it is walked.
+    let raw = if a[1] == 0 && flags & AT_EMPTY_PATH != 0 {
+        Vec::new()
+    } else {
+        path(c, a[1])?
+    };
     // Whether the file keeps inode flags, as a tmpfs one does, whose
     // `shmem_getattr` gives them as attributes.
     let noop = &mut |_: &mut u32| {};
@@ -12019,10 +12020,18 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         }
         4 | 6 | 262 => {
             let (dir, raw, out, follow) = if n == 262 {
-                if a[3] & !0x1100 != 0 {
+                // `AT_NO_AUTOMOUNT` and `statx`'s `AT_STATX_SYNC_TYPE` too.
+                if a[3] as u32 as u64
+                    & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE)
+                    != 0
+                {
                     return Err(Errno::EINVAL);
                 }
-                let raw = path(c, a[1])?;
+                // A null path with it is an empty one (`getname_maybe_null`).
+                let raw = match a[1] {
+                    0 if a[3] & AT_EMPTY_PATH != 0 => Vec::new(),
+                    at => path(c, at)?,
+                };
                 // With AT_FDCWD, the working directory itself, as Linux's
                 // `vfs_fstatat` hands a dfd that is no descriptor to statx.
                 if raw.is_empty() && a[3] & 0x1000 != 0 && a[0] as i32 == -100 {
@@ -12324,10 +12333,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                                 )?;
                             }
                             None => {
-                                if let Ok(stat) = c.files.fs().metadata(&p, true)
-                                    && stat.mode & 0o170000 == 0o100000
-                                {
-                                    writable()?;
+                                match c.files.fs().metadata(&p, true) {
+                                    Ok(stat) if stat.mode & 0o170000 == 0o100000 => writable()?,
+                                    // `vfs_truncate`, which opens nothing.
+                                    Ok(stat) if stat.mode & 0o170000 != DIRECTORY => {
+                                        return Err(Errno::EINVAL);
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -12740,16 +12752,20 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             Ok(0)
         }
         133 | 259 => {
-            let (dir, raw, mode, dev) = if n == 133 {
-                (
-                    (-100i32) as u64,
-                    name_path(c, a[0])?,
-                    a[1] as u32,
-                    a[2] as u32,
-                )
+            let (dir, ptr, mode, dev) = if n == 133 {
+                ((-100i32) as u64, a[0], a[1], a[2] as u32)
             } else {
-                (a[0], name_path(c, a[1])?, a[2] as u32, a[3] as u32)
+                (a[0], a[1], a[2], a[3] as u32)
             };
+            // A `umode_t`, whose kind is looked at before the path
+            // (`may_mknod`).
+            let mode = u32::from(mode as u16);
+            match mode & 0o170000 {
+                0 | 0o100000 | 0o010000 | 0o140000 | 0o020000 | 0o060000 => {}
+                DIRECTORY => return Err(Errno::EPERM),
+                _ => return Err(Errno::EINVAL),
+            }
+            let raw = name_path(c, ptr)?;
             mknod(c, dir, &raw, mode, dev)?;
             Ok(0)
         }
@@ -12801,6 +12817,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         86 | 265 => link(c, n, a),
         88 | 266 => {
             let target = string(c, a[0])?;
+            if target.is_empty() {
+                return Err(Errno::ENOENT);
+            }
             let (dir, raw) = if n == 88 {
                 ((-100i32) as u64, name_path(c, a[1])?)
             } else {

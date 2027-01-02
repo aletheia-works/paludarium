@@ -1329,7 +1329,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   延長はありません。それなしでビルドした Linux と同じく、`RSEQ_FLAG_SLICE_EXT_DEFAULT_ON` は
   `EINVAL`、`rseq_slice_yield` は `ENOSYS` です。
 - **保護キー**：仮想 CPU には保護キーがありません（`CPUID` は PKU を報告しません）。そのため
-  `pkey_alloc` は、そういう CPU での Linux と同じく `ENOSPC` を返し、プログラムは保護キーなしで
+  `pkey_alloc` は、そういう CPU での Linux と同じく `EINVAL` を返し、プログラムは保護キーなしで
   続けます。`RDPKRU` と `WRPKRU` は、そういう CPU と同じく `SIGILL` でプログラムを止めます。
 - **セグメントレジスタの一部**：`lfs`、`lgs`、`lss`、`lar`、`lsl`、`verr`、`verw` は
   `SIGILL` でプログラムを止めます。CPU は 64 ビットモードでしか動かないので、互換モードの

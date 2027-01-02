@@ -2625,9 +2625,8 @@ kernel.
 
 - Protection keys answer as Linux does on a CPU without them, which the
   virtual CPU is (`CPUID` reports no PKU): no key is ever allocated, not even
-  the default key 0. `pkey_alloc` gives `ENOSPC`, or `EINVAL` for a flag or
-  for rights other than `PKEY_DISABLE_ACCESS` and `PKEY_DISABLE_WRITE`;
-  `pkey_free` gives `EINVAL`; and `pkey_mprotect` with key `-1` is `mprotect`,
+  the default key 0. `pkey_alloc` gives `EINVAL` whatever its arguments
+  (`arch_set_user_pkey_access`), and so does `pkey_free`; and `pkey_mprotect` with key `-1` is `mprotect`,
   while any other key gives `EINVAL` after the checks Linux makes first (an
   empty range succeeds, an overflowing one gives `ENOMEM`).
 

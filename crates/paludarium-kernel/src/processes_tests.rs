@@ -2642,6 +2642,25 @@ mod limit_permissions {
         );
         assert_eq!(set_limit(&mut k, &mut t, &m, 0, [1024, 8192]), 0);
     }
+    /// Whose thread it is comes before what the mask holds
+    /// (`argument-order.c`).
+    #[test]
+    fn an_affinity_is_its_owner_s_to_change() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        let (parent, child) = (u64::from(t.tid), u64::from(ct.tid));
+        become_user(&mut c, &mut ct, &cm, 2000);
+        let (eperm, einval) = (Errno::EPERM, Errno::EINVAL);
+        for (mask, own) in [(1, 0), (0, einval.to_syscall_return())] {
+            cm.write_u64(GuestAddr(DATA), mask).unwrap();
+            m.write_u64(GuestAddr(DATA), mask).unwrap();
+            let mut set = |pid| syscall(&mut c, &mut ct, &cm, 203, [pid, 8, DATA, 0, 0, 0]);
+            assert_eq!([0, child].map(&mut set), [own; 2]);
+            assert_eq!(set(parent), eperm.to_syscall_return());
+            let by_root = syscall(&mut k, &mut t, &m, 203, [child, 8, DATA, 0, 0, 0]);
+            assert_eq!(by_root, own);
+        }
+    }
     #[test]
     fn another_process_limits_need_its_ids_before_anything_else() {
         let (mut k, mut t, m) = setup();

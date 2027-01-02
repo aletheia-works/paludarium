@@ -1313,7 +1313,7 @@ pub(crate) struct Devpts {
     terminals: Mutex<BTreeMap<u32, Weak<Terminal>>>,
     /// What the machine has one of, whichever devpts a terminal is of. The
     /// machine's own devpts alone keeps it (`_shared`): the file the console
-    /// goes to is a slave, which keeps the devpts `mount` made that it is of
+    /// goes to is a slave, which keeps the devpts `mount` or `fsopen` made that it is of
     /// (`Slave::_devpts`).
     all: Weak<All>,
     _shared: Option<Arc<All>>,
@@ -1431,7 +1431,7 @@ impl Devpts {
             }
         }
     }
-    /// Whether no devpts `mount` made is left, `self` being the machine's
+    /// Whether no devpts `mount` or `fsopen` made is left, `self` being the machine's
     /// own.
     fn alone(&self) -> bool {
         // Most machines never make one: no lock for them.
@@ -1876,9 +1876,6 @@ pub(crate) struct Master {
     /// The node it was opened through, `/dev/ptmx` or devpts's own
     /// `/dev/pts/ptmx`, which its `fstat` shows.
     node: crate::devices::Node,
-    /// Where that node is, when it was opened through a mount other than
-    /// the kernel's own: the slave's directory is found from there.
-    place: Option<Vec<u8>>,
     /// The devpts its terminal is of, which stays for as long as it is
     /// open, with no mount of it left too.
     devpts: Arc<Devpts>,
@@ -1902,7 +1899,7 @@ pub(crate) struct Slave {
     /// `/dev/tty`'s node, for an `alias`: its `fstat`, `fchmod` and
     /// `fchown` are that node's, not the terminal's.
     node: Option<crate::devices::Node>,
-    /// The devpts `mount` made that its terminal is of, which lasts while
+    /// The devpts `mount` or `fsopen` made that its terminal is of, which lasts while
     /// it is open, as while a master is; none for the machine's own, which
     /// the machine keeps.
     _devpts: Option<Arc<Devpts>>,
@@ -1931,7 +1928,7 @@ impl Slave {
     }
 }
 
-/// The device of the devpts `mount` made that the terminal file `file` is
+/// The device of the devpts `mount` or `fsopen` made that the terminal file `file` is
 /// of; none for another file, and for a terminal of the machine's own.
 pub(crate) fn device_of(file: &Arc<dyn FileHandle>) -> Option<u64> {
     let devpts = side(file)?.terminal().devpts.upgrade()?;
@@ -1976,7 +1973,6 @@ pub(crate) fn open_master(
         terminal,
         flags: AtomicU32::new(flags & (3 | NONBLOCK)),
         node: crate::devices::Node::new(entry, &nodes),
-        place,
         devpts,
     }))
 }
@@ -2863,16 +2859,18 @@ fn terminal_ioctl(
             let fd = c.files.reserve(c.group.nofile())?;
             // The slave in the devpts the master finds now, by the mount it
             // was opened through (`devpts_mntget`): its own, or none
-            // (`ENODEV`) where the place has another devpts by now.
+            // (`ENODEV`) where the place has another devpts by now. The
+            // place is the one its descriptor's mount shows its node at,
+            // when that is another than the kernel's own.
             let (place, root) = match side {
-                Side::Master(master) => (master.place.as_deref(), master.devpts.root()),
+                Side::Master(master) => (descriptor.shown.as_deref(), master.devpts.root()),
                 Side::Slave(_) => (None, crate::devices::pts_root(0)),
             };
             let its = |kept: Option<&paludarium_vfs::Kept>| match side {
                 Side::Master(master) => master.devpts.is(kept),
                 Side::Slave(_) => true,
             };
-            // One of a devpts `mount` made is found by a place only.
+            // One of a devpts `mount` or `fsopen` made is found by a place only.
             let unplaced = place.is_none() && !its(None);
             let devpts = place
                 .ok_or(Errno::ENOENT)

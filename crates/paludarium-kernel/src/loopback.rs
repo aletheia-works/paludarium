@@ -160,6 +160,7 @@ pub(crate) type Offer = (u16, u16, u8);
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Sender {
     pub(crate) priority: u32,
+    pub(crate) mark: u32,
     pub(crate) tos: u8,
     pub(crate) tclass: u8,
     pub(crate) ids: (u32, u32),
@@ -177,6 +178,7 @@ impl Default for Sender {
     fn default() -> Self {
         Self {
             priority: 0,
+            mark: 0,
             tos: 0,
             tclass: 0,
             ids: (0, 0),
@@ -851,22 +853,22 @@ impl Link {
     /// that starts there passes over the urgent byte unless it is read
     /// `inline` (`SO_OOBINLINE`), losing it if `MSG_OOB` has not taken it.
     /// With `peek` it is a peek, that many bytes in.
-    /// Returns the count, whether the read ends at the mark, and when the
-    /// stream's last bytes came, the time all its unread bytes take
-    /// ([`Stream::read_stamped`]).
+    /// Returns the count, how many bytes it passed over before them, whether
+    /// the read ends at the mark, and when the stream's last bytes came, the
+    /// time all its unread bytes take ([`Stream::read_stamped`]).
     pub(crate) fn read(
         &self,
         side: usize,
         stream: &Stream,
         buf: &mut [u8],
         (peek, inline): (Option<usize>, bool),
-    ) -> Result<(usize, bool, Option<u64>), Errno> {
+    ) -> Result<(usize, usize, bool, Option<u64>), Errno> {
         if buf.is_empty() {
             return match peek {
                 Some(from) => stream.peek_from(from, buf),
                 None => stream.read_stamped(buf, false),
             }
-            .map(|(n, stamp)| (n, false, stamp));
+            .map(|(n, stamp)| (n, 0, false, stamp));
         }
         let (start, mark, stale) = {
             let all = self.urgent();
@@ -899,12 +901,12 @@ impl Link {
             self.consumed(side, passed + n);
             if passed > 0 && result.is_err() {
                 // The urgent byte went; nothing else waits yet.
-                return result.map(|(n, stamp)| (n, false, stamp));
+                return result.map(|(n, stamp)| (n, skip, false, stamp));
             }
             result?
         };
         let at = mark.is_some_and(|(at, _)| at == start + (skip + n) as u64);
-        Ok((n, at && n > 0, stamp))
+        Ok((n, skip, at && n > 0, stamp))
     }
     /// `side` read or passed over `count` more bytes; past its mark the
     /// urgent byte is gone (`urg_data` cleared).

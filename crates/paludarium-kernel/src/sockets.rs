@@ -2,6 +2,7 @@
 //! `O_ASYNC` sends. Buffers and peer lifetime belong to the Kernel.
 use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, PRI, ReadinessHub};
 use crate::fasync::{FileOwner, Notice, O_ASYNC, Reason, Registration};
+use crate::files::{O_APPEND, O_DIRECT, O_NOATIME};
 use crate::net_core::File;
 use crate::socket_memory::HeldBytes;
 use crate::syscalls::{Context, Outcome};
@@ -77,8 +78,11 @@ pub(crate) struct PipeEnd {
     /// again through `/proc/self/fd` has of its own ([`FileHandle::reopen`]).
     nonblocking: AtomicBool,
     /// `O_DIRECT` of this description (`pipe2`, `F_SETFL`): its writes
-    /// are packets ([`PipeBuf`]). An open refuses it (`do_dentry_open`).
+    /// are packets ([`PipeBuf`], `is_packetized`). An open refuses it (`do_dentry_open`).
     direct: AtomicBool,
+    /// `O_APPEND` and `O_NOATIME` of this description: a pipe keeps and
+    /// tells them, and no more.
+    unused: AtomicU32,
     /// The pipe's read and write ends, while some description holds each,
     /// which an open of the other end through a link takes.
     ends: Arc<Mutex<[Weak<SocketPairEnd>; 2]>>,
@@ -527,8 +531,6 @@ impl Drop for PipeCharge {
             .change(self.user, self.held.load(Ordering::SeqCst), 0);
     }
 }
-/// `O_DIRECT`, which makes a pipe's writes packets (`is_packetized`).
-const O_DIRECT: u32 = 0o40000;
 /// One of a pipe's buffers, as Linux's `struct pipe_buffer` keeps it: its
 /// unread bytes start `offset` into its page. A write of its own appends
 /// to one that may `merge` (`PIPE_BUF_FLAG_CAN_MERGE`); a read stops at
@@ -614,6 +616,7 @@ impl PipeEnd {
                 nonblocking: AtomicBool::new(flags & NONBLOCK != 0),
                 // `__do_pipe_flags` gives O_DIRECT to the write end only.
                 direct: AtomicBool::new(false),
+                unused: AtomicU32::new(0),
                 ends: Arc::clone(&ends),
                 writer: None,
                 signalling: Arc::default(),
@@ -626,6 +629,7 @@ impl PipeEnd {
                 attributes,
                 nonblocking: AtomicBool::new(flags & NONBLOCK != 0),
                 direct: AtomicBool::new(flags & O_DIRECT != 0),
+                unused: AtomicU32::new(0),
                 ends,
                 writer: None,
                 signalling: Arc::default(),
@@ -664,6 +668,7 @@ impl PipeEnd {
             attributes: Arc::clone(&self.attributes),
             nonblocking: AtomicBool::new(flags & NONBLOCK != 0),
             direct: AtomicBool::new(false),
+            unused: AtomicU32::new(flags & (O_APPEND | O_NOATIME)),
             ends: Arc::clone(&self.ends),
             writer,
             signalling: Arc::default(),
@@ -1220,14 +1225,16 @@ impl FileHandle for PipeEnd {
         } else {
             0
         };
-        access | nonblocking | signals | direct
+        access | nonblocking | signals | direct | self.unused.load(Ordering::SeqCst)
     }
-    /// `O_NONBLOCK` and `O_DIRECT`; `O_ASYNC` is this description's
+    /// Every flag [`crate::files::setfl`] changes; `O_ASYNC` is this description's
     /// registration, which [`crate::fasync::set_flags`] makes.
     fn set_flags(&self, flags: u32) -> Result<(), Errno> {
         self.nonblocking
             .store(flags & NONBLOCK != 0, Ordering::SeqCst);
         self.direct.store(flags & O_DIRECT != 0, Ordering::SeqCst);
+        self.unused
+            .store(flags & (O_APPEND | O_NOATIME), Ordering::SeqCst);
         Ok(())
     }
     fn reopens(&self) -> bool {
@@ -3416,6 +3423,10 @@ const SO_PROTOCOL: u32 = 38;
 const SO_DOMAIN: u32 = 39;
 const SO_PEEK_OFF: u32 = 42;
 const SO_BUSY_POLL: u32 = 46;
+/// `SO_RCVMARK` and `SO_RCVPRIORITY`, which give nothing of what an AF_UNIX
+/// socket receives.
+const SO_RCVMARK: u32 = 75;
+const SO_RCVPRIORITY: u32 = 82;
 const SO_INCOMING_CPU: u32 = 49;
 /// `SO_ATTACH_FILTER`, a classic filter, and `SO_GET_FILTER`, which gets
 /// it: one number, set and got.
@@ -3449,6 +3460,8 @@ struct Options {
     send_buffer: i32,
     receive_buffer: i32,
     mark: i32,
+    receive_mark: bool,
+    receive_priority: bool,
     busy_poll: i32,
     incoming_cpu: i32,
     receive_timeout: Timeout,
@@ -3577,6 +3590,8 @@ impl Default for Options {
             send_buffer: DEFAULT_BUFFER,
             receive_buffer: DEFAULT_BUFFER,
             mark: 0,
+            receive_mark: false,
+            receive_priority: false,
             busy_poll: 0,
             incoming_cpu: -1,
             receive_timeout: Timeout::Forever,
@@ -3713,6 +3728,8 @@ fn set_option_on(
         SO_NO_CHECK => options.no_check = on,
         SO_PRIORITY => options.priority = value,
         SO_MARK => options.mark = value,
+        SO_RCVMARK => options.receive_mark = on,
+        SO_RCVPRIORITY => options.receive_priority = on,
         SO_BUSY_POLL => options.busy_poll = value,
         SO_INCOMING_CPU => options.incoming_cpu = value,
         SO_RCVLOWAT => options.receive_low_water = if value < 0 { i32::MAX } else { value.max(1) },
@@ -4023,6 +4040,8 @@ fn get_option_on(
         SO_RCVTIMEO | SO_RCVTIMEO_NEW => options.receive_timeout.timeval().to_vec(),
         SO_SNDTIMEO | SO_SNDTIMEO_NEW => options.send_timeout.timeval().to_vec(),
         SO_MARK => int(options.mark),
+        SO_RCVMARK => int(options.receive_mark.into()),
+        SO_RCVPRIORITY => int(options.receive_priority.into()),
         SO_PEEK_OFF => int(socket.lock_sides()[socket.side].peek_offset),
         SO_BUSY_POLL => int(options.busy_poll),
         SO_INCOMING_CPU => int(options.incoming_cpu),
@@ -6585,8 +6604,7 @@ impl FileHandle for SocketPairEnd {
         self.flags.load(Ordering::SeqCst)
     }
     fn set_flags(&self, flags: u32) -> Result<(), Errno> {
-        self.flags
-            .store(2 | flags & (NONBLOCK | O_ASYNC), Ordering::SeqCst);
+        crate::files::keep_setfl(&self.flags, flags);
         Ok(())
     }
 }

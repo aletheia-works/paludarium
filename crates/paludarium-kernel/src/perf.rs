@@ -2074,10 +2074,7 @@ impl FileHandle for EventFile {
         O_RDWR | self.status.load(Ordering::Relaxed)
     }
     fn set_flags(&self, flags: u32) -> Result<(), Errno> {
-        self.status.store(
-            flags & (crate::events::NONBLOCK | crate::fasync::O_ASYNC),
-            Ordering::Relaxed,
-        );
+        crate::files::keep_setfl(&self.status, flags);
         Ok(())
     }
 }

@@ -1856,10 +1856,7 @@ impl FileHandle for Instance {
         self.flags.load(Ordering::SeqCst)
     }
     fn set_flags(&self, flags: u32) -> Result<(), Errno> {
-        self.flags.store(
-            flags & (NONBLOCK | crate::fasync::O_ASYNC),
-            Ordering::SeqCst,
-        );
+        crate::files::keep_setfl(&self.flags, flags);
         Ok(())
     }
 }

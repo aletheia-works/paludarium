@@ -23,6 +23,8 @@ const SETRESUID: u64 = 117;
 const SETFSGID: u64 = 123;
 const GETDENTS64: u64 = 217;
 const UNSHARE: u64 = 272;
+const FORK: u64 = 57;
+const SETNS: u64 = 308;
 const OPEN_TREE: u64 = 428;
 const MOVE_MOUNT: u64 = 429;
 const PRLIMIT64: u64 = 302;
@@ -496,9 +498,9 @@ fn remount(e: &mut Env, at: &str, data: &str) -> i64 {
 /// own or without CAP_SYS_ADMIN there, name an ID it does not map, or
 /// remount or unmount one its parent mounted. The two `EPERM` of `mount`
 /// come from the check of the mount namespace, which answers before that of
-/// the caller's own user namespace for every caller here: no test has a
-/// caller that passes the first without the capability in its own user
-/// namespace, so `mount`'s own check has no test. Not compared with Linux here; the guest has the rows of a
+/// the caller's own user namespace for every caller here
+/// ([`mount_of_a_devpts_asks_the_callers_own_user_namespace`] has a caller
+/// that passes the first). Not compared with Linux here; the guest has the rows of a
 /// user namespace with no mount namespace of its own, of IDs and of the
 /// parent's devpts, where a runner lets it make a user namespace.
 #[test]
@@ -530,6 +532,30 @@ fn a_user_namespace_is_refused_what_is_not_its_own() {
     assert_eq!(e.call(UMOUNT2, [at, MNT_DETACH, 0, 0, 0]), EINVAL);
 }
 
+/// `mount` of a devpts asks for `CAP_SYS_ADMIN` in the caller's own user
+/// namespace, besides the one over its mount namespace: a caller that
+/// entered, by `setns`, the mount namespace of a user namespace its user
+/// made has the second by being that namespace's owner, and is refused once
+/// it has no capability of its own. Not compared with Linux.
+#[test]
+fn mount_of_a_devpts_asks_the_callers_own_user_namespace() {
+    let mut e = Env::new();
+    e.on(MKDIR, "/a", [0o755, 0]);
+    let pid = e.call(FORK, [0; 5]);
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let mut child = Env { k, t, m };
+    own_namespaces(&mut child);
+    let there = e.on(OPEN, &format!("/proc/{pid}/ns/mnt"), [0, 0]);
+    assert!(there >= 0, "{there}");
+    assert_eq!(e.call(SETNS, [there as u64, CLONE_NEWNS, 0, 0, 0]), 0);
+    assert_eq!(devpts(&mut e, "/a", ""), 0);
+    let at = e.put(1, "/a");
+    assert_eq!(e.call(UMOUNT2, [at, 0, 0, 0, 0]), 0);
+    drop_capabilities(&mut e);
+    assert_eq!(devpts(&mut e, "/a", ""), EPERM);
+}
+
 /// The root of a user namespace mounts a devpts in a mount namespace of its
 /// own, and remounts and unmounts it.
 #[test]
@@ -548,6 +574,8 @@ fn a_devpts_is_mounted_in_a_user_namespace_of_the_callers_own() {
 
 /// `fsopen` makes a devpts as `mount` does: its parameters are the options
 /// of a `mount`, and `fsmount` gives its mount, which is one of its own.
+/// No guest row compares `TIOCGPTPEER` before `move_mount`, `statmount` by a
+/// descriptor, or `max=0` and `ptmxmode=666` given by `fsconfig`.
 #[test]
 fn fsopen_makes_a_devpts() {
     let mut e = Env::new();
@@ -583,6 +611,8 @@ fn fsopen_makes_a_devpts() {
     let early = e.call(IOCTL, [b0 as u64, TIOCGPTPEER, RDWR_NOCTTY, 0, 0]);
     assert!(early >= 0, "{early}");
     close(&mut e, early);
+    // Its mount is none `statmount` finds by a descriptor until then.
+    assert_eq!(described(&mut e, b0).0, ENOENT);
     let at_fdcwd = (-100i64) as u64;
     let (empty, to) = (e.put(1, ""), e.put(2, "/b"));
     assert_eq!(
@@ -591,11 +621,10 @@ fn fsopen_makes_a_devpts() {
     );
     let a0 = master(&mut e, "/a/ptmx");
     assert_eq!((number(&mut e, a0), number(&mut e, b0)), (0, 0));
-    // A master opened before the mount had a place keeps the place it was
-    // opened at, which is gone, so its slave has no name
-    // (`limitations.md`; not compared with Linux).
-    let peer = e.call(IOCTL, [b0 as u64, TIOCGPTPEER, RDWR_NOCTTY, 0, 0]);
-    assert_eq!(peer, ENOENT);
+    // A master opened before the mount had a place opens its terminal
+    // where the mount is now.
+    assert_eq!(peer(&mut e, b0), "/b/0");
+    assert_eq!(described(&mut e, b0).0, 0);
     assert_ne!(device(&mut e, "/a/ptmx"), device(&mut e, "/b/ptmx"));
     assert_eq!(node(&mut e, "/b/ptmx").0 & 0o7777, 0o666);
     assert_eq!(node(&mut e, "/b/0").0 & 0o7777, 0o640);
@@ -660,11 +689,73 @@ fn a_mount_of_one_file_of_a_devpts_is_a_place_of_it() {
     assert_eq!(e.stat("/a/0"), 0);
 }
 
+/// A device on a mount that is `nodev` opens for nobody: not by its name,
+/// and not by the link of a descriptor that is open on it, while the mount
+/// is there and once it is detached (the guest `kept-mount-flags`).
+#[test]
+fn a_device_on_a_nodev_mount_opens_by_no_link_of_a_descriptor() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/p", [0o755, 0]), 0);
+    assert_eq!(e.bind("/dev/pts", "/p"), 0);
+    let (none, at) = (e.put(0, ""), e.put(1, "/p"));
+    // `MS_REMOUNT | MS_BIND | MS_NODEV`.
+    assert_eq!(e.call(MOUNT, [none, at, none, 32 | 4096 | 4, 0]), 0);
+    let held = e.on(OPEN, "/p/ptmx", [O_PATH, 0]);
+    assert!(held >= 0, "{held}");
+    assert_eq!(e.on(OPEN, "/p/ptmx", [RDWR_NOCTTY, 0]), EACCES);
+    let link = format!("/proc/self/fd/{held}");
+    assert_eq!(e.on(OPEN, &link, [RDWR_NOCTTY, 0]), EACCES);
+    let at = e.put(1, "/p");
+    assert_eq!(e.call(UMOUNT2, [at, MNT_DETACH, 0, 0, 0]), 0);
+    assert_eq!(e.on(OPEN, &link, [RDWR_NOCTTY, 0]), EACCES);
+}
+
+/// What `statmount` by the descriptor `fd` (`STATMOUNT_BY_FD`) gives, and
+/// the ID of the mount it describes.
+fn described(e: &mut Env, fd: i64) -> (i64, u64) {
+    // `struct mnt_id_req`: its size, the descriptor, `STATMOUNT_MNT_BASIC`.
+    let words: Vec<u8> = [32u64 | (fd as u64) << 32, 0, 2, 0]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let request = e.put(4, "");
+    e.m.write(GuestAddr(request), &words).unwrap();
+    let r = e.call(457, [request, OUT, 4096, 1, 0]);
+    (r, e.m.read_u64(GuestAddr(OUT + 40)).unwrap())
+}
+
+/// `statmount` by a descriptor (`STATMOUNT_BY_FD`) of a file or a directory
+/// of a devpts `mount` or `fsopen` made describes the mount the file is on, and is
+/// `ENOENT` once that mount is detached, where Linux 7.4 still describes it
+/// (`limitations.md`). No guest row compares it.
+#[test]
+fn statmount_by_a_descriptor_of_a_new_devpts() {
+    let mut e = Env::new();
+    assert_eq!(devpts(&mut e, "/a", ""), 0);
+    let by = |e: &mut Env, path: &str, flags: u64| {
+        let fd = e.on(OPEN, path, [flags, 0]);
+        assert!(fd >= 0, "{path}: {fd}");
+        (fd, described(e, fd))
+    };
+    let (_, machines) = by(&mut e, "/dev/pts/ptmx", O_PATH);
+    assert_eq!(machines.0, 0);
+    let (dir, own) = by(&mut e, "/a", DIRECTORY);
+    assert_eq!(own.0, 0);
+    assert_ne!(own.1, machines.1);
+    assert_eq!(by(&mut e, "/a/ptmx", O_PATH).1, own);
+    let linked = format!("/proc/self/fd/{dir}/ptmx");
+    assert_eq!(by(&mut e, &linked, O_PATH).1, own);
+    let at = e.put(1, "/a");
+    assert_eq!(e.call(UMOUNT2, [at, MNT_DETACH, 0, 0, 0]), 0);
+    assert_eq!(described(&mut e, dir).0, ENOENT);
+    // The link of its directory still leads into it.
+    assert!(e.on(OPEN, &linked, [O_PATH, 0]) >= 0);
+}
+
 /// A master opened through the link of a directory's descriptor. In the
 /// machine's own devpts it is as it was before a devpts could be mounted
 /// (its `umount2` is the emulator's answer, not compared with Linux);
-/// in one `mount` made no place is noted for it, so its slave has no name
-/// (Linux 7.4 opens it; in `limitations.md`).
+/// in one `mount` made its slave opens where that devpts is mounted.
 #[test]
 fn a_master_opened_through_a_directory_link() {
     let mut e = Env::new();
@@ -680,8 +771,7 @@ fn a_master_opened_through_a_directory_link() {
     let m = master(&mut e, &format!("/proc/self/fd/{dir}/ptmx"));
     assert!(m >= 0, "{m}");
     assert_eq!(number(&mut e, m), 0);
-    let peer = e.call(IOCTL, [m as u64, TIOCGPTPEER, RDWR_NOCTTY, 0, 0]);
-    assert_eq!(peer, ENOENT);
+    assert_eq!(peer(&mut e, m), "/a/0");
 }
 
 #[test]
@@ -728,8 +818,9 @@ fn a_devpts_has_no_names_but_its_own() {
 
 /// A file of the machine's own devpts opened through the link of a
 /// directory's descriptor is on its device and reads as its name, as before
-/// a devpts could be mounted. In a devpts `mount` made such a file has no
-/// place noted (`limitations.md`). Not compared with Linux.
+/// a devpts could be mounted
+/// ([`a_file_opened_through_a_directory_link_in_a_new_devpts`] has one a
+/// `mount` made). Not compared with Linux.
 #[test]
 fn a_file_of_the_machines_devpts_opened_through_a_directory_link() {
     let mut e = Env::new();
@@ -758,13 +849,12 @@ fn a_file_of_the_machines_devpts_opened_through_a_directory_link() {
     assert_eq!(e.call(UMOUNT2, [at, 0, 0, 0, 0]), EINVAL);
 }
 
-/// What `limitations.md` says of a file opened through the link of a
-/// directory's descriptor in a devpts `mount` made: a master and a slave
-/// are on that devpts's device, a directory and an `O_PATH` descriptor on
-/// the device of the devpts on `/dev/pts`. Not compared with Linux, where
-/// all four should be on the devpts's own.
+/// A file opened through the link of a directory's descriptor
+/// (`/proc/self/fd/N/name`) in a devpts `mount` or `fsopen` made is where an `openat`
+/// from that descriptor finds it: on the devpts's own device, named by the
+/// place the devpts is mounted at, and keeping that mount in use.
 #[test]
-fn the_device_of_a_file_opened_through_a_directory_link_in_a_new_devpts() {
+fn a_file_opened_through_a_directory_link_in_a_new_devpts() {
     let mut e = Env::new();
     assert_eq!(devpts(&mut e, "/a", ""), 0);
     let dir = e.on(OPEN, "/a", [DIRECTORY, 0]);
@@ -772,17 +862,29 @@ fn the_device_of_a_file_opened_through_a_directory_link_in_a_new_devpts() {
     assert_ne!(own, machines);
     let m = master(&mut e, &format!("/proc/self/fd/{dir}/ptmx"));
     assert!(m >= 0, "{m}");
-    for (name, flags, on) in [
-        ("ptmx", RDWR_NOCTTY, own),
-        ("0", RDWR_NOCTTY, own),
-        (".", DIRECTORY, machines),
-        ("ptmx", O_PATH, machines),
-        ("0", O_PATH, machines),
+    assert_eq!(number(&mut e, m), 0);
+    assert_eq!(peer(&mut e, m), "/a/0");
+    for (name, flags, named) in [
+        ("ptmx", RDWR_NOCTTY, "/a/ptmx"),
+        ("0", RDWR_NOCTTY, "/a/0"),
+        (".", DIRECTORY, "/a"),
+        ("ptmx", O_PATH, "/a/ptmx"),
+        ("0", O_PATH, "/a/0"),
     ] {
         let fd = e.on(OPEN, &format!("/proc/self/fd/{dir}/{name}"), [flags, 0]);
         assert!(fd >= 0, "{name}: {fd}");
-        assert_eq!(e.call(FSTAT, [fd as u64, OUT, 0, 0, 0]), 0);
-        let device = e.m.read_u64(GuestAddr(OUT)).unwrap();
-        assert_eq!(device, on, "{name} {flags:o}");
+        assert_eq!(held_device(&mut e, fd), own, "{name} {flags:o}");
+        let shown = link(&mut e, &format!("/proc/self/fd/{fd}"));
+        assert_eq!(shown, named, "{name} {flags:o}");
+        close(&mut e, fd);
     }
+    // One such file alone keeps the mount in use.
+    close(&mut e, m);
+    let only = e.on(OPEN, &format!("/proc/self/fd/{dir}/ptmx"), [O_PATH, 0]);
+    assert!(only >= 0, "{only}");
+    close(&mut e, dir);
+    let at = e.put(1, "/a");
+    assert_eq!(e.call(UMOUNT2, [at, 0, 0, 0, 0]), EBUSY);
+    close(&mut e, only);
+    assert_eq!(e.call(UMOUNT2, [at, 0, 0, 0, 0]), 0);
 }

@@ -387,6 +387,37 @@ static void where_its_mount_is(const char *from, const char *name, int flags) {
     end();
 }
 
+// A file the kernel makes, by its name below a bind mount of its file system or
+// of a directory of that, or below a proc file system made there (no `from`):
+// under a rule on each place.
+static void by_its_name(const char *from, const char *name) {
+    const char *const rules[] = {"/dev", "/proc", ".", "a", "b", from ? from : "/"};
+    char path[96];
+    snprintf(path, sizeof path, "a/%s", name);
+    fresh();
+    need(unshare(CLONE_NEWNS), "unshare");
+    if (from)
+        need(mount(from, "a", NULL, MS_BIND | MS_REC, NULL), "bind");
+    else
+        need(mount("proc", "a", "proc", 0, NULL), "proc");
+    for (int j = 0; j < 6; j++) {
+        fflush(stdout);
+        pid_t child = fork();
+        need(child, "fork");
+        if (!child) {
+            alarm(20);
+            int set = ruleset();
+            beneath(set, rules[j]);
+            enforce(set);
+            printf(" %d", opens(path, O_RDONLY | O_NOCTTY));
+            fflush(stdout);
+            _exit(0);
+        }
+        done(child);
+    }
+    end();
+}
+
 // The directories the kernel makes: under a rule on each, and on another.
 static void of_its_directories(void) {
     static const char *const all[] = {"/dev", "/dev/pts", "/dev/mqueue", "/proc"};
@@ -641,6 +672,24 @@ int main(void) {
     char made[64];
     snprintf(made, sizeof made, "/dev/mqueue/%s", queue);
     unlink(made);
+    static const char *const named[][2] = {
+        {"/dev/pts", "ptmx"},     {"/dev", "null"},
+        {"/dev", "pts/ptmx"},     {"/proc", "version"},
+        {"/proc", "sys/kernel/ostype"}, {"/proc/sys", "kernel/ostype"},
+        {NULL, "version"},        {NULL, "sys/kernel/ostype"},
+    };
+    for (int i = 0; i < 8; i++) {
+        char own[32];
+        snprintf(own, sizeof own, "%d", row++);
+        need(mkdir(own, 0755), own);
+        printf("by its name, %s, %s:", named[i][0] ? named[i][0] : "a proc made", named[i][1]);
+        if (!(child = begin())) {
+            need(chdir(own), own);
+            by_its_name(named[i][0], named[i][1]);
+            _exit(0);
+        }
+        done(child);
+    }
     need(mkdir("left", 0755), "left");
     printf("of one that left:");
     if (!(child = begin())) {

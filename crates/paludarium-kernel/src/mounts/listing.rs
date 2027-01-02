@@ -338,8 +338,13 @@ fn statmount(
             if d.path.is_empty() {
                 return Err(Errno::EINVAL);
             }
+            // A file of a devpts `mount` or `fsopen` made is on the mount its
+            // descriptor keeps, which no path of its own leads to.
+            let kept = (d.keeps.as_ref())
+                .filter(|_| crate::devices::pts_made(&d.path).is_some())
+                .map(|pin| pin.unique());
             let at = d.file.guest_path_hint().unwrap_or(d.path);
-            if at.windows(2).any(|w| w == b"/\0") {
+            if kept.is_none() && at.windows(2).any(|w| w == b"/\0") {
                 return Err(Errno::ENOENT);
             }
             let id = space.fs.mount_id(&at);
@@ -347,7 +352,7 @@ fn statmount(
                 .fs
                 .mounts()
                 .into_iter()
-                .find(|m| m.id == id)
+                .find(|m| kept.map_or(m.id == id, |unique| m.unique == unique))
                 .ok_or(Errno::ENOENT)?
         }
         None => {

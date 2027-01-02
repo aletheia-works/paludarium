@@ -4222,13 +4222,7 @@ impl paludarium_host::FileHandle for PidFd {
         self.flags.load(Ordering::SeqCst)
     }
     fn set_flags(&self, flags: u32) -> Result<(), Errno> {
-        // The access stays what it was opened with, and so do
-        // `PIDFD_THREAD`, `PIDFD_AUTOKILL` and `O_CLOEXEC`, which `F_SETFL`
-        // cannot change.
-        let kept = self.flags.load(Ordering::SeqCst)
-            & (3 | PIDFD_THREAD as u32 | PIDFD_AUTOKILL | O_CLOEXEC);
-        self.flags
-            .store(kept | flags & PIDFD_NONBLOCK as u32, Ordering::SeqCst);
+        crate::files::keep_setfl(&self.flags, flags);
         Ok(())
     }
 }
@@ -5680,12 +5674,6 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         pidfd_allowed(flags, &a, &parent.state.credentials)?;
-        // CLONE_SETTLS: the fs base, as arch_prctl(ARCH_SET_FS) takes it.
-        if a[1] >= paludarium_types::USER_ADDRESS_LIMIT
-            || flags & 0x80000 != 0 && a[4] >= crate::vsyscall::TASK_SIZE_MAX
-        {
-            return Err(Errno::EPERM);
-        }
         // sched_fork: a deadline task's child is EAGAIN.
         let (sched, reset_nice) = self
             .group
@@ -5751,6 +5739,7 @@ impl Kernel {
                 self.host.clock(ClockId::Realtime).unwrap_or(0),
             );
         }
+        clone_base(flags, a[4])?;
         let mut userfaults = crate::userfaultfd::Events::default();
         if let Some(child_mem) = &child_mem {
             crate::userfaultfd::fork(&child_mem.view(), &mut userfaults);
@@ -7720,6 +7709,7 @@ impl Kernel {
             fragment: std::mem::take(&mut thread.state.fragment),
             cpu,
             personality,
+            last_fault: thread.state.last_fault,
             arrivals: thread.state.arrivals,
             process_notices: thread.state.process_notices,
             // exec keeps the seccomp mode and filters.
@@ -7727,6 +7717,11 @@ impl Kernel {
             seccomp_sync: thread.state.seccomp_sync,
             // And PR_SET_NO_NEW_PRIVS, which nothing clears.
             no_new_privs: thread.state.no_new_privs,
+            // `begin_new_exec` leaves `sas_ss_flags`.
+            alt_stack: crate::AltStack {
+                flags: thread.state.alt_stack.flags,
+                ..crate::AltStack::default()
+            },
             // And the task's ptrace state: the call it is in, its ID before,
             // the syscall-exit stop to come.
             ptrace: std::mem::take(&mut thread.state.ptrace),
@@ -7776,6 +7771,16 @@ impl Kernel {
         self.release_vfork();
         Ok((closed, image.fails || copy_failed || overcommitted))
     }
+}
+/// `copy_thread`'s check of the fs base `CLONE_SETTLS` asks for, as
+/// `arch_prctl(ARCH_SET_FS)` takes it (`EPERM`): after the limit on tasks and
+/// the new namespaces, before the task has an ID. The stack may be anywhere.
+pub(crate) fn clone_base(flags: u64, base: u64) -> Result<(), Errno> {
+    const CLONE_SETTLS: u64 = 0x80000;
+    if flags & CLONE_SETTLS != 0 && base >= crate::vsyscall::TASK_SIZE_MAX {
+        return Err(Errno::EPERM);
+    }
+    Ok(())
 }
 /// What an exec that loaded its program gives: the descriptors it closed,
 /// and whether the program then cannot start

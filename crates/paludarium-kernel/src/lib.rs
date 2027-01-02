@@ -96,6 +96,7 @@ mod fifo_link_tests;
 mod files;
 mod filesystems;
 mod hugetlb;
+mod ifreq;
 mod inet;
 mod interface;
 mod io_accounting;
@@ -1433,6 +1434,8 @@ pub struct ThreadState {
     /// that mask, and the own one, which Linux keeps as `saved_sigmask`.
     pub(crate) wait_own_mask: Option<(u64, u64)>,
     pub alt_stack: AltStack,
+    /// The last exception of the thread's code that gave a signal.
+    pub(crate) last_fault: signals::LastFault,
     pub clear_child_tid: u64,
     pub exit_status: Option<ExitStatus>,
     pub(crate) pending: sigpending::Pending,
@@ -2144,6 +2147,41 @@ impl Kernel {
         }
     }
 
+    /// `reason`, where it is a fetch from a page that is not there and may be
+    /// read but not run, as Linux has it once it brought the page in: the
+    /// fault of a page that is there, or SIGBUS past the end of a file.
+    fn refused_fetch(mem: &AddressSpace, reason: ExitReason) -> ExitReason {
+        let ExitReason::PageFault {
+            rip,
+            addr,
+            write: false,
+            fetch: true,
+            mapped: true,
+            present: false,
+        } = reason
+        else {
+            return reason;
+        };
+        match mem.bring_in(addr) {
+            Ok(()) => ExitReason::PageFault {
+                rip,
+                addr,
+                write: false,
+                fetch: true,
+                mapped: true,
+                present: true,
+            },
+            Err(fault) if fault.bus => ExitReason::BusError {
+                rip,
+                addr,
+                write: false,
+                fetch: true,
+                present: false,
+                poison: fault.poison,
+            },
+            Err(_) => reason,
+        }
+    }
     /// The fault of `thread` on a page the `userfaultfd` numbered `context`
     /// waits for ([`userfaultfd::fault`]): it waits, or with
     /// `UFFD_FEATURE_SIGBUS` takes SIGBUS (`BUS_ADRERR`), as Linux's
@@ -2192,7 +2230,7 @@ impl Kernel {
             mem.retry_own_fault(
                 paludarium_types::GuestAddr(access.address),
                 access.write,
-                access.fetch,
+                access.runs(),
             );
         } else {
             // Not tried again, it ends here: `page-faults` counted it as it
@@ -2209,7 +2247,7 @@ impl Kernel {
                 });
         }
         if sigbus {
-            signals::queue(
+            signals::queue_fault(
                 &mut thread.state,
                 signals::PendingSignal {
                     counted: false,
@@ -3102,19 +3140,15 @@ impl Kernel {
             write,
             fetch,
             mapped: true,
-            ..
+            present,
         } = reason
-            && let Some((context, reason)) = mem.userfault_for(addr, write, fetch)
+            && let Some((context, access)) =
+                userfaultfd::Access::of(mem, addr, write, fetch, present)
         {
             thread.cpu.rip = rip;
-            let access = userfaultfd::Access {
-                address: addr.0,
-                write,
-                fetch,
-                reason,
-            };
             return self.userfault(thread, mem, context, access);
         }
+        let reason = Self::refused_fetch(mem, reason);
         // One a sampling event is to see ([`paludarium_mmu::faults::arm`]):
         // the page is brought in, and the samples and signals are those of
         // the instruction, which then runs again, as Linux's return from the
@@ -3385,7 +3419,7 @@ impl Kernel {
             // has it or stopped it meanwhile, and may have mended the fault.
             let lost = signals::blocked_like(&thread.state, number).is_some();
             let stops = thread.state.ptrace.stops;
-            signals::queue(&mut thread.state, fault);
+            signals::queue_fault(&mut thread.state, fault);
             let next = self.checkpoint(thread, mem);
             if lost
                 && next == Next::Resume
@@ -3689,7 +3723,7 @@ impl Kernel {
             // The return to the restored context faults on its SS, as
             // Linux's `iret` does, at the restored instruction.
             syscalls::Outcome::RestoredFault(fault) => {
-                signals::queue(
+                signals::queue_fault(
                     &mut thread.state,
                     signals::segment_fault(fault.trap(), fault.error()),
                 );

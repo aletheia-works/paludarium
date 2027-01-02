@@ -909,8 +909,7 @@ impl FileHandle for QueueFile {
         self.flags.load(Ordering::SeqCst)
     }
     fn set_flags(&self, flags: u32) -> Result<(), Errno> {
-        let mode = self.flags() & O_ACCMODE;
-        self.flags.store(mode | flags & NONBLOCK, Ordering::SeqCst);
+        crate::files::keep_setfl(&self.flags, flags);
         Ok(())
     }
 }

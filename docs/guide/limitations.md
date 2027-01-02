@@ -642,10 +642,6 @@ still follow 7.0 and are moving to master
   path (080434cbb0). Unit tests cover them. The differential tests compare
   `O_EMPTYPATH`, for `openat`, `openat2` and `io_uring`'s opens, on the
   latest kernel only; `OPENAT2_REGULAR` only unit tests cover.
-- **A namespace link of a process that may not be looked at**: an open with
-  `O_PATH | O_NOFOLLOW` of `/proc/<pid>/ns/net` is `EACCES`, where Linux 7.4
-  opens the link itself, and one with `O_NOFOLLOW` alone is `EACCES` too,
-  where Linux gives `ELOOP` (in progress).
 - **A new name written with a slash after it, on a way through a magic
   link**: a call that makes a name in `/dev`, `/dev/mqueue` or `/proc` asks
   the way to it first (`EACCES` where a directory on it may not be searched).
@@ -757,21 +753,17 @@ still follow 7.0 and are moving to master
     one that sends to a multicast group (`ENETUNREACH` here); one that
     sends into a route that rejects; the order of `ENETUNREACH` and a
     control message's error; and `OutNoRoutes`, which that `ENETUNREACH`
-    does not count. An IPv6 address that no device has and a local route
-    covers (`ip -6 route add local`) is not here: a connection from a
-    socket bound to it with `IPV6_FREEBIND` times out, where Linux 7.4
-    answers it. A link-local address or `::1` that only another device
+    does not count. A link-local address or `::1` that only another device
     than the one the socket names has is missing to `bind` alone, which
     takes it with `IP_FREEBIND`, `IP_TRANSPARENT` or `ip_nonlocal_bind`,
     or IPv6's own of them: the socket then goes on as one
     bound to an address that is here, while any device has it, and counts
     as bound to one that is not once none does. Neither is compared with
     Linux.
-  - A socket bound to an address that was there and is then taken away
-    from the namespace goes on as if it were there: it sends and connects from it
-    on the loopback. Linux 7.4 answers `ENETUNREACH` to an IPv4 socket's
-    `sendto`, a UDP one's `connect` and a TCP one's, each with no option
-    set. A transparent socket and an IPv6 one are not compared.
+  - An IPv6 socket bound to an address that is then taken away from the
+    namespace goes on as if it were there, which is not compared with
+    Linux. So does a TCP connection made before, of IPv4 too, where Linux
+    keeps what each side writes until the address is back.
   - A UDP socket reaches the DNS stub and the guest's own sockets on the
     loopback; a datagram to any other address is `ENETUNREACH`. One
     connected elsewhere to a peer the policy does not allow, or in
@@ -1737,13 +1729,7 @@ still follow 7.0 and are moving to master
   bit 47 on, where a machine with five levels (a Xeon Platinum 8370C) takes
   one two pages under bit 56 and refuses one a page under it; `clone` with
   `CLONE_SETTLS` has the same limit here, and what it answers for the bases
-  between was measured with four levels only. Where such a `clone` has
-  another fault as well, three were measured: `CLONE_THREAD` with no
-  `CLONE_SIGHAND`, `CLONE_SIGHAND` with no `CLONE_VM`, and `CLONE_NEWNS`
-  with `CLONE_FS` are `EINVAL` first, on Linux 7.4 and here. For every other
-  fault, which error Linux gives first was not measured; here the ones
-  checked after the base give way to its `EPERM`, among them `CLONE_NEWIPC`
-  with `CLONE_SYSVSEM` and the limits on tasks. A
+  between was measured with four levels only. A
   far `jmp` or `call` with REX.W takes an `m16:64` pointer, as
   Intel's CPUs do, where AMD's read `m16:32`. `set_thread_area` is not implemented,
   so the GDT's thread-local entries stay empty, and the limit of the CPU
@@ -2467,9 +2453,9 @@ still follow 7.0 and are moving to master
   `chown` gives a file, and those of a file a guest makes there, are kept
   only while the emulator runs, not on the host file. The next run sees
   every file there as root's again.
-- **proc file systems, in part**: Landlock checks a file of a proc file system mounted elsewhere, or
-  of a bind mount of `/proc`, by its path in the kernel's own `/proc`, so
-  a rule on the mount's directory does not reach it (an open by a link in
+- **proc file systems, in part**: Landlock checks a file of a proc file system mounted inside a
+  directory the kernel makes (`/proc`, `/dev`), or of a bind mount of `/proc`
+  there, by its path in the kernel's own `/proc` (an open by a link in
   `/proc/<pid>/fd`, or by a `cwd` or `root` link, asks for the directories
   above the mount the file was opened through, or the directory is on, as
   well). A call that takes two
@@ -2533,21 +2519,11 @@ still follow 7.0 and are moving to master
   of CI's runners takes it, so the differential test leaves it out and a
   unit test has it. Once its mount is detached, an open directory of it still lists
   its names, but `openat` and the other calls that take that directory's
-  descriptor find none (`ENOENT`), where Linux opens them (in progress). A
-  file opened through the link of a directory's descriptor
-  (`/proc/self/fd/N/ptmx`) in a devpts `mount` or `fsopen` made has no place noted: a
-  master gets `ENOENT` from `TIOCGPTPEER`, where Linux opens its terminal;
-  the file does not keep the mount in use, and its link in `/proc/self/fd`
-  reads as its name from the devpts's root alone. `fstat` of a master or a
-  slave opened so gives the devpts's own device, but of a directory or an
-  `O_PATH` descriptor the device of the devpts on `/dev/pts` (in progress).
-  A master opened by the descriptor of a mount `fsmount` gave, before
-  `move_mount` gives the mount a place, opens its terminal by `TIOCGPTPEER`
-  until then, and gets `ENOENT` from it afterwards, as it keeps the place
-  it was opened at (not compared with Linux; in progress).
-  `statmount` by a descriptor (`STATMOUNT_BY_FD`) of a file or directory of
-  a devpts `mount` or `fsopen` made is `ENOENT`, where Linux describes the mount (not
-  compared; in progress). All devpts together have 4096 pairs, of which one mounted
+  descriptor find none (`ENOENT`), where Linux opens them (in progress). `statmount` by a
+  descriptor (`STATMOUNT_BY_FD`) of a file of a devpts `mount` or `fsopen`
+  made describes the mount the descriptor keeps, but is `ENOENT` once that
+  mount is detached, where Linux 7.4 still describes it, and before
+  `move_mount` gives it a place (not measured; only unit tests have these). All devpts together have 4096 pairs, of which one mounted
   from another mount namespace than the first leaves 1024, as Linux's
   `kernel.pty.max` and `kernel.pty.reserve` start (not measured). A proc file system may be mounted, or moved
   with `move_mount`, on the generated `/proc` itself. Once Linux's checks
@@ -2921,10 +2897,10 @@ still follow 7.0 and are moving to master
   keyrings in `/proc/keys` count their new credentials at once. An open
   checks the file its path reaches before it opens it (and the file it made
   after), so another thread renaming the name in between can make the two
-  differ. An open by a link in `/proc/<pid>/fd`, or by a `cwd`, `root` or `exe` link,
-  needs the rights on the link in `/proc` too, where Linux asks for the file it leads to alone. The link alone
-  is asked for by `truncate`, by the links of `map_files`,
-  and where nothing tells where the file is: for a working directory or a
+  differ. An open by a link in `/proc/<pid>/fd` or `map_files`, or by a `cwd`, `root` or
+  `exe` link, needs the rights on the link in `/proc` too, where Linux asks for the
+  file it leads to alone, as `truncate` by such a link does here. The link alone
+  is asked for where nothing tells where the file is: for a working directory or a
   root that a rename took out of its mount, a
   file whose name or whose directory was removed, one that another file has the
   name of, one that a rename took out of its mount, one whose mount is in no mount
@@ -2972,7 +2948,10 @@ still follow 7.0 and are moving to master
   veth pair. A TCP connection queues none of those ICMP errors, where
   Linux queues those its SYN brings back (`tcp_v4_err`, `tcp_v6_err`);
   this is being implemented. `MSG_ZEROCOPY`'s notices and the stamps of a
-  TCP connection through the host are never queued, `SOF_TIMESTAMPING_OPT_STATS` adds no
+  TCP connection through the host are never queued. ICMPv6's no route comes
+  only of a route of the sender's own that rejects: a packet to an address
+  that the namespace across a veth pair has no route for is lost, where
+  Linux's answers with that error. `SOF_TIMESTAMPING_OPT_STATS` adds no
   `SCM_TIMESTAMPING_OPT_STATS` (`tcp_get_timestamping_opt_stats`), and a
   nonblocking TCP write cut short by a full buffer marks no byte, where
   Linux marks the last it took. A TCP stamp takes of `SO_RCVBUF` what a
@@ -2994,12 +2973,13 @@ still follow 7.0 and are moving to master
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
   TCP and UDP levels that the [features](./features) do not list, such as
   `IP_RETOPTS` and every UDP one but `UDP_CORK`, `UDP_SEGMENT` and
-  `UDP_GRO`, and `SO_RCVMARK`, which is being implemented. `SO_RCVLOWAT`
+  `UDP_GRO`. `SO_RCVLOWAT`
   is of a TCP connection of the loopback alone: a socket that is not
   connected, a listener, a connection the host carries and a UDP socket
   refuse it and do not tell it, and a connection that `connect` with
   `AF_UNSPEC` ends loses it. A blocking `MSG_PEEK` under it is not held
-  back and takes what there is. Whether Linux finds such a connection
+  back and takes what there is; with `MSG_WAITALL`, one that found nothing
+  at first ends as soon as all it asks for has come. Whether Linux finds such a connection
   readable before its buffer is full was not compared. `IP_MTU` and
   `IPV6_MTU` are `ENOPROTOOPT` (this is being implemented), and the path
   MTU options do not reach a connection the host carries. What a closed
@@ -3024,10 +3004,7 @@ still follow 7.0 and are moving to master
   until one is acknowledged, which stay Linux's defaults here (this is
   being implemented).
   `SO_BSDCOMPAT`, `SO_NOFCS` and `TCP_THIN_DUPACK` do nothing for such a
-  socket on Linux either. An internet
-  socket's `SO_MARK` is kept, but its packets do not carry it: a socket
-  filter reads 0 for a packet's mark (`SKF_AD_MARK`), where Linux's
-  packets carry their sender's (`skb->mark`). `SO_DONTROUTE` keeps a
+  socket on Linux either. `SO_DONTROUTE` keeps a
   socket's IPv4 lookups to routes of link scope or narrower, and these
   three of them are being implemented: a listener's answers, which take
   any route, where Linux's take only such (`inet_csk_route_req`); a
@@ -3050,10 +3027,7 @@ still follow 7.0 and are moving to master
   datagram's `sendmsg` checks the other control messages Linux takes but
   does nothing more with them: `IP_PKTINFO`, `IP_RETOPTS`, `IP_PROTOCOL`,
   `IPV6_PKTINFO`, `IPV6_FLOWINFO` and the extension headers
-  (their lengths only), and `SOL_SOCKET`'s
-  `SO_MARK` and `SO_PRIORITY`. A TCP socket's `sendmsg` checks those two
-  as well. `SO_MARK`'s message, like the option, needs `CAP_NET_RAW` or
-  `CAP_NET_ADMIN`, else it is `EPERM`, before its length is checked. A TCP connection the host carries reads, for an
+  (their lengths only). A TCP connection the host carries reads, for an
   `IPV6_UNICAST_HOPS` of -1, the hop limit of the route its segments take
   now, where Linux reads the route it kept. No security module is modelled, so `SO_PASSSEC`
   brings no `SCM_SECURITY` and `SO_PEERSEC` is `ENOPROTOOPT`, as on a Linux
@@ -3061,6 +3035,12 @@ still follow 7.0 and are moving to master
   with AppArmor `SO_PEERSEC` gives the peer's label. `SO_RCVTIMEO` and
   `SO_SNDTIMEO` round to a 1000 Hz tick, where Linux rounds to its own
   `CONFIG_HZ`.
+- **A peek for all of its buffer, in part**: a blocking `recv` with
+  `MSG_PEEK` and `MSG_WAITALL` on TCP that asks for more than the receive
+  buffer holds returns what there is once that is full, where Linux waits
+  until its time is up, for good without one. One whose bytes another call
+  reads as it waits returns those it had found, where Linux goes on with
+  what comes next.
 - **Signals ignored at the start**: in WebAssembly and on a Windows host no
   signal starts ignored, where Linux's `execve` keeps the ones the program
   was started with ignored.
@@ -3270,15 +3250,10 @@ still follow 7.0 and are moving to master
   room in a pipe returns 0 once the pipe has room. Linux looks at the file
   after the wait, and sends what the file grew by meanwhile. (A file with no
   read to give is refused after the wait, as on Linux.)
-- **`sendfile` into a file set to append**: a socket, an eventfd, a pidfd,
-  a timerfd and a signalfd do not keep the `O_APPEND` that
-  `fcntl(F_SETFL)` sets, and `F_GETFL` does not show it, where Linux's
-  does. So a `sendfile` into one is not refused for it: no bytes of
-  `/proc/<pid>/clear_refs`, and bytes of a plain file that has none at
-  its position, are 0, where Linux gives `EINVAL`. A plain file that has
-  bytes there was not measured. Only those five kinds of file were
-  measured. `/proc/<pid>/mem` opened to append, at a
-  position with its top bit, gives an `EINVAL` that is not counted in
+- **`O_ASYNC` of a netlink socket**: `F_SETFL` drops it, where Linux keeps
+  it; no signal comes of it.
+- **`sendfile` into `/proc/<pid>/mem` opened to append**: at a position
+  with its top bit, it gives an `EINVAL` that is not counted in
   `/proc/<pid>/io`; Linux was not measured there.
 - **Share of deadline tasks, in part**: there is no
   `sched/fair_server` in debugfs, which sets what each CPU keeps from
@@ -3530,8 +3505,8 @@ still follow 7.0 and are moving to master
   their lifetimes as of the last netlink request, read or poll in its
   namespace, where Linux takes the time it goes. Making one takes
   only a name, an address and an MTU for each end (`EOPNOTSUPP` for the
-  other attributes) and none of the `ifinfomsg`s' flags; changing one,
-  only `IFF_UP` and its namespace. A veth end's address without one asked
+  other attributes), and of the `ifinfomsg`s' flags only `IFF_UP`; changing
+  one, only `IFF_UP` and its namespace. A veth end's address without one asked
   comes from a sequence of the emulator's own, not the kernel's random
   numbers; its link watch comes at once, where Linux's may come a second
   later, and so its operational state is found as it is told of; it has one
@@ -3541,9 +3516,12 @@ still follow 7.0 and are moving to master
   (`SIOCSIFMTU` is `ENOTTY`); changing the MTU is being implemented. The
   interface requests that set or delete an address (`SIOCSIFADDR`,
   `SIOCSIFBRDADDR`, `SIOCSIFNETMASK`, `SIOCSIFDSTADDR`, `SIOCDIFADDR`) are
-  `ENOTTY` too: netlink sets the addresses. The first namespace shows `lo` alone too, where Linux
+  `ENOTTY` too: netlink sets the addresses. So are those that set a name, a
+  hardware address, a queue's length or a map, and `SIOCETHTOOL`, and
+  `SIOCSIFFLAGS` takes no address's label (`ENODEV`), by which Linux
+  deletes the address. The first namespace shows `lo` alone too, where Linux
   shows the host's interfaces. Netlink has only `NETLINK_ROUTE`,
-  `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC` (`EPROTONOSUPPORT` for the
+  `NETLINK_USERSOCK`, `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC` (`EPROTONOSUPPORT` for the
   rest). Socket diagnostics tell only of AF_UNIX, TCP and UDP sockets:
   AF_NETLINK and AF_PACKET have no handler (`ENOENT`), nor have raw
   sockets, SCTP and MPTCP, whose handlers Linux loads as modules, and

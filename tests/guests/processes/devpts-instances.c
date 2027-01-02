@@ -135,8 +135,8 @@ int main(void) {
         return 1;
     }
     if (!mkdtemp(base)) return 2;
-    const char *directories[] = {"a", "b", "c", "o", "n", "n/pts", "t", "f", "u"};
-    for (int i = 0; i < 9; i++)
+    const char *directories[] = {"a", "b", "c", "o", "n", "n/pts", "t", "f", "u", "l"};
+    for (int i = 0; i < 10; i++)
         if (mkdir(at(directories[i]), 0755)) return 2;
     close(open(at("file"), O_WRONLY | O_CREAT, 0600));
 
@@ -176,10 +176,25 @@ int main(void) {
     printf(" getcwd=%s", getcwd(cwd, sizeof cwd) ? cwd + strlen(base) : "none");
     printf(" .. is the directory above=%d\n", !stat("..", &up) && !stat(base, &above) && up.st_ino == above.st_ino && up.st_dev == above.st_dev);
     if (chdir("/")) return 2;
-    /* Not here: a master opened through the directory's link
-       (/proc/self/fd/N/ptmx). Linux 7.4 opens its slave by TIOCGPTPEER
-       (/a/2); the emulator notes no place for it and answers ENOENT, which
-       limitations.md has. */
+    /* What the link of the directory's descriptor leads to
+       (/proc/self/fd/N/name) is in a as well, and named there. */
+    {
+        char link[64];
+        snprintf(link, sizeof link, "/proc/self/fd/%d/ptmx", folder);
+        int linked = master("a by its directory's link", link);
+        peer("a by its directory's link", linked);
+        const char *inside[] = {"ptmx", "1", ".", "ptmx", "1"};
+        const int flags[] = {O_RDWR | O_NOCTTY, O_RDWR | O_NOCTTY, O_RDONLY | O_DIRECTORY, O_PATH, O_PATH};
+        for (int i = 0; i < 5; i++) {
+            snprintf(link, sizeof link, "/proc/self/fd/%d/%s", folder, inside[i]);
+            int fd = open(link, flags[i]);
+            printf("by the link %s flags=%o: open=%d", inside[i], flags[i], failed(fd));
+            printf(" on a's file system=%d", on(fd, at("a")));
+            printf(" named=%s\n", named(fd));
+            close(fd);
+        }
+        close(linked);
+    }
     close(folder);
     close(by_master);
     close(path);
@@ -408,6 +423,25 @@ int main(void) {
         printf("landlock status=%x\n", status);
     }
 
+    /* A file opened through the link of a directory's descriptor keeps its
+       devpts in use by itself. */
+    {
+        devpts("l", 0, NULL);
+        char link[64];
+        int above = open(at("l"), O_RDONLY | O_DIRECTORY);
+        snprintf(link, sizeof link, "/proc/self/fd/%d/ptmx", above);
+        int held = open(link, O_PATH);
+        close(above);
+        printf("l held by the link of its directory=%d\n", failed(held));
+        unmount("l", 0);
+        close(held);
+        unmount("l", 0);
+        /* Not here: statmount by that descriptor (STATMOUNT_BY_FD), which
+           no row of any guest compares yet. Linux 7.4 describes the mount,
+           detached too; unit tests have what the emulator answers, and
+           limitations.md the difference. */
+    }
+
     /* fsopen makes one too, with the options of a mount as its parameters. */
     {
         int context = (int)syscall(SYS_fsopen, "devpts", 0);
@@ -429,6 +463,8 @@ int main(void) {
         ioctl(inside, TIOCSPTLCK, &zero);
         printf(" number=%d", ioctl(inside, TIOCGPTN, &number) ? -errno : number);
         printf(" move=%d\n", failed(syscall(SYS_move_mount, made, "", AT_FDCWD, at("f"), 4)));
+        /* Its terminal opens where the mount is by now. */
+        peer("fsmount's ptmx once it is placed", inside);
         shown("f");
         node("f/ptmx", at("f/ptmx"));
         node("f/0", at("f/0"));

@@ -184,10 +184,7 @@ int main(void) {
     int high_placed = lseek(high, -4096, SEEK_SET) == -4096;
     int null_appending = open("/dev/null", O_WRONLY | O_APPEND), zero_appending = open("/dev/zero", O_WRONLY | O_APPEND);
     if (null_appending < 0 || zero_appending < 0) fail("the other files to send to");
-    /* Other files that no open makes. Not these, nor a socket or an
-       eventfd, set to append: they do not keep the O_APPEND of F_SETFL
-       here, which F_GETFL shows, so they refuse nothing for it, a
-       difference the guide lists. */
+    /* Other files that no open makes. */
     sigset_t some;
     sigemptyset(&some);
     sigaddset(&some, SIGUSR2);
@@ -268,6 +265,16 @@ int main(void) {
         at_name = "at 2 GiB";
         to(others[i].name, others[i].out);
         edges(others[i].name, others[i].out);
+    }
+    /* The ones that no open makes, set to append. */
+    for (size_t i = 0; i < sizeof others / sizeof *others; i++) {
+        char name[64];
+        int out = others[i].out;
+        if (out != sockets[1] && out != event && out != pidfd && out != timer && out != signals) continue;
+        if (fcntl(out, F_SETFL, fcntl(out, F_GETFL) | O_APPEND)) fail("F_SETFL");
+        snprintf(name, sizeof name, "%s set to append", others[i].name);
+        to(name, out);
+        edges(name, out);
     }
     at = (off_t)1 << 31;
     at_name = "at 2 GiB";

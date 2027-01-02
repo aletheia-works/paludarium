@@ -160,6 +160,7 @@ pub(crate) type Offer = (u16, u16, u8);
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Sender {
     pub(crate) priority: u32,
+    pub(crate) mark: u32,
     pub(crate) tos: u8,
     pub(crate) tclass: u8,
     pub(crate) ids: (u32, u32),
@@ -177,6 +178,7 @@ impl Default for Sender {
     fn default() -> Self {
         Self {
             priority: 0,
+            mark: 0,
             tos: 0,
             tclass: 0,
             ids: (0, 0),

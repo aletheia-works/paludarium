@@ -34,7 +34,7 @@ CODE(at_trap, "int3\n ud2");
 extern char at_push[], at_pop[], at_call[], at_ret[], at_load[], at_store[], at_enter[], at_pushf[], at_sse[], at_lock[],
     at_calls[], at_trap[];
 
-enum { PLAIN = 1, ALT = 2, WAITS = 4, RETURNS = 8 };
+enum { PLAIN = 1, ALT = 2, WAITS = 4, RETURNS = 8, OTHER_PLAIN = 16 /* but for SIGUSR2, whose handler is on the same stack */ };
 static uint64_t stack_pointer, code;
 static int how, told;
 static long long left_at, left_stack;
@@ -86,7 +86,10 @@ static void row(const char *name, uint64_t address, char *at, int flags) {
         if (how & (PLAIN | ALT)) {
             struct sigaction s = {.sa_sigaction = told_of, .sa_flags = SA_SIGINFO | (how & ALT ? SA_ONSTACK : 0)};
             int of[] = {SIGSEGV, SIGBUS, SIGTRAP, SIGUSR2};
-            for (int i = 0; i < 4; i++) sigaction(of[i], &s, NULL);
+            for (int i = 0; i < 4; i++) {
+                if (of[i] == SIGUSR2 && (how & OTHER_PLAIN)) s.sa_flags = SA_SIGINFO;
+                sigaction(of[i], &s, NULL);
+            }
         }
         if (how & WAITS) {
             sigset_t set;
@@ -131,6 +134,7 @@ int main(void) {
         ROW("int3, its handler on the same stack", at_trap, PLAIN);
         ROW("a signal waits", at_calls, ALT | WAITS);
         ROW("a signal waits, its handler on the same stack", at_calls, PLAIN | WAITS);
+        ROW("a signal waits, its handler alone on the same stack", at_calls, ALT | WAITS | OTHER_PLAIN);
         ROW("a signal waits, its handler returns", at_calls, ALT | WAITS | RETURNS);
         ROW("a signal waits with no handler", at_calls, WAITS);
         ROW("a return to the kernel's last page", (char *)0xfffffffffffff000ull, ALT);

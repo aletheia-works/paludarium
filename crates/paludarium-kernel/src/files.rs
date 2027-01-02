@@ -15817,7 +15817,12 @@ pub(crate) fn open_with(
         .then(|| c.files.reserve(c.group.nofile()))
         .transpose()?;
     // Nothing returns until these are put back.
-    let earlier = searched.map(|at| c.files.jumps.replace(vec![(raw.clone(), Some(at))]));
+    let earlier = searched.map(|at| {
+        if p.keeps_start() {
+            c.files.jumped_to.borrow_mut().push(p.prefix(at));
+        }
+        c.files.jumps.replace(vec![(raw.clone(), Some(at))])
+    });
     if own_paths {
         crate::proc_mounts::begin_own_paths();
     }
@@ -16713,50 +16718,6 @@ fn mount_of(c: &Context<'_>, path: &Route) -> u64 {
 fn mount_of_name(c: &Context<'_>, path: &Route) -> u64 {
     c.files.fs().mount_id_at(&path.parent(), true)
 }
-/// The mount a walk that crosses none (`RESOLVE_NO_XDEV`) is on from its start
-/// to its end, whatever covers the directory it starts in since that was
-/// opened. Each step, to a name or by `..`, goes on to what covers the place it
-/// comes to: the walk may start in a covered directory, but one that comes to
-/// it, or back to it, is on the mount on top.
-struct WalkedMount {
-    id: u64,
-    unique: u64,
-    /// Where it is mounted.
-    at: Vec<u8>,
-}
-impl WalkedMount {
-    /// That of what a walk starts from; none for a mount that is nowhere in the
-    /// caller's namespace.
-    fn of(c: &Context<'_>, from: &WalkFrom) -> Option<Self> {
-        let (id, unique) = match from {
-            WalkFrom::Cwd(cwd) => (None, Some(cwd.on?)),
-            WalkFrom::Descriptor(d) => (Some(d.file.mount_held()?), None),
-        };
-        let mut mounts = c.files.namespaced().mounts().into_iter();
-        let own = mounts.find(|m| id.map_or(unique == Some(m.unique), |id| id == m.id))?;
-        Some(Self {
-            id: own.id,
-            unique: own.unique,
-            at: own.path,
-        })
-    }
-    /// Whether the step from its `here` to `to`, a name there or the directory
-    /// above, leaves it.
-    fn left(&self, c: &Context<'_>, here: &Route, to: &Route) -> bool {
-        let (shown, next) = (mount_of(c, here), mount_of(c, to));
-        if shown == self.id {
-            return next != shown;
-        }
-        // Something covers `here`, so the paths tell of the cover alone. The
-        // open goes by them too, so it must not come to a mount on the cover.
-        let up = to.len() < here.len();
-        up && *here == self.at || self.covered(c, to) || !up && next != shown
-    }
-    /// Whether another mount is on its `place`.
-    fn covered(&self, c: &Context<'_>, place: &[u8]) -> bool {
-        c.files.namespaced().covered_on(self.unique, place)
-    }
-}
 /// The path `openat2` opens for `raw` from `dir` with the `RESOLVE_*` flags
 /// `resolve`, as Linux's walk with them (`LOOKUP_NO_XDEV` and the rest)
 /// goes one name at a time, at most 40 symbolic links:
@@ -16791,19 +16752,12 @@ fn resolve_scoped(
     flags: u32,
     resolve: u64,
 ) -> Result<Walked, Errno> {
-    let join = |parts: &[Vec<u8>]| -> Route {
-        if parts.is_empty() {
-            return Route::from_root("/");
-        }
-        let names = parts.iter().flat_map(|p| [&b"/"[..], p].concat());
-        Route::from_root(names.collect::<Vec<u8>>())
-    };
-    let split = |p: &[u8]| -> Vec<Vec<u8>> {
+    let named_at = |p: &[u8]| {
         p.split(|&b| b == b'/')
             .filter(|p| !p.is_empty() && *p != b".")
-            .map(<[u8]>::to_vec)
-            .collect()
+            .fold(Route::from_root("/"), |at, name| at.join(name))
     };
+    let fs = c.files.fs();
     let scoped = resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0;
     // The proc file system the walk is in where a path names it as `/proc`: the
     // kernel's own, or that of the directory it starts in. What was looked at
@@ -16817,12 +16771,12 @@ fn resolve_scoped(
     } else {
         Some(c.files.walk_from(dir)?)
     };
-    let own_root = c.files.root();
+    let own_root = c.files.root_place();
     let mut start = match &from {
         Some(from) => {
             let start = (c.files).joined_from(&own_root, Some(from.clone()), b".".to_vec())?;
             let start = c.files.reached_by(c.files.kept_in(&own_root, start));
-            start.normalized()?.into_shown()
+            start.normalized()?
         }
         None => own_root.clone(),
     };
@@ -16834,7 +16788,7 @@ fn resolve_scoped(
         None => None,
     };
     let mut view = own.map(|(file, view)| {
-        start = file;
+        start = named_at(&file);
         view
     });
     // A bind mount of the kernel's own files that it starts on, by the
@@ -16848,22 +16802,16 @@ fn resolve_scoped(
         None => None,
     };
     InProc::see(&view);
-    // In a mounted proc file system `leave` tells, and an absolute path starts
-    // at the root as it is.
-    let on = match &from {
-        Some(from) if resolve & RESOLVE_NO_XDEV != 0 && view.is_none() => WalkedMount::of(c, from),
-        _ => None,
-    };
-    let mut root = split(if scoped { &start } else { &own_root });
+    let mut root = if scoped { start.clone() } else { own_root };
     // Where a scoped walk starts again.
     let first = (root.clone(), view.clone());
-    let mut parts = if raw.first() == Some(&b'/') {
+    let mut at = if raw.first() == Some(&b'/') {
         if resolve & RESOLVE_BENEATH != 0 {
             return Err(EXDEV);
         }
         root.clone()
     } else {
-        split(&start)
+        start
     };
     // `O_CREAT | O_EXCL` follows no last link either, as `build_open_flags`
     // walks with `O_NOFOLLOW` then.
@@ -16877,10 +16825,13 @@ fn resolve_scoped(
         .collect();
     let mut links = 0;
     let cached = resolve & RESOLVE_CACHED != 0;
+    // Whether the walk knows its root: from the start, or since a `..` or an absolute
+    // link asked for it.
+    let mut rooted = scoped || raw.first() == Some(&b'/');
     // Has the walk leave the mount at its `file`, which `RESOLVE_NO_XDEV`
     // refuses: the names it goes on from, and those of a scoped walk's root. Where
     // nothing tells the place, they are those of the files' own paths.
-    let leave = |view: &mut ProcView, file: &[u8], root: &mut Vec<Vec<u8>>| {
+    let leave = |view: &mut ProcView, file: &[u8], root: &mut Route| {
         let known = view.as_ref().is_some_and(|at| at.root.is_some());
         if known && resolve & RESOLVE_NO_XDEV != 0 {
             return Err(EXDEV);
@@ -16889,10 +16840,10 @@ fn resolve_scoped(
         InProc::see(view);
         let place = |file: &[u8]| {
             let place = left.as_ref().and_then(|at| at.place(file));
-            split(&place.map_or_else(|| file.to_vec(), |(_, place)| place))
+            named_at(&place.map_or_else(|| file.to_vec(), |(_, place)| place))
         };
         if scoped {
-            *root = place(&join(root));
+            *root = place(root);
         }
         Ok(place(file))
     };
@@ -16911,7 +16862,7 @@ fn resolve_scoped(
             continue;
         }
         named = !matches!(&part[..], b"." | b"..");
-        let here = join(&parts);
+        let here = at.clone();
         bound = bound.filter(|at| at.place(&here).is_some());
         // Before the name is looked up in it, `.` and `..` too.
         let mut known = found.take();
@@ -16935,30 +16886,34 @@ fn resolve_scoped(
         match &part[..] {
             b"." => continue,
             b".." => {
+                rooted = true;
                 // Where the bind mount it is on shows it: the process's root is
                 // told by that, and above the mount's own root it goes on there.
                 // A scoped walk does not come so far.
                 let place = bound.as_ref().filter(|_| !scoped).and_then(|at| {
                     let (_, place) = at.place(&here)?;
-                    Some((split(&place), at.root.as_ref()?.place == place))
+                    Some((named_at(&place), at.root.as_ref()?.place == place))
                 });
                 // Beneath a scoped walk's directory; at the process's root
                 // exactly, which a working directory outside it is not.
                 let at_root = match &place {
-                    Some((place, _)) => *place == root,
-                    None if scoped => parts.len() <= root.len(),
-                    None => parts == root || parts.is_empty(),
+                    Some((place, _)) => place.shown() == root.shown(),
+                    None if scoped => here.len() <= root.len(),
+                    None => here.shown() == root.shown() || here == b"/",
                 };
                 if at_root {
                     if resolve & RESOLVE_BENEATH != 0 {
                         return Err(EXDEV);
                     }
                     // What covers the directory it comes back to is on top of it.
-                    if on.as_ref().is_some_and(|on| on.covered(c, &here)) {
+                    let top = fs.into_cover(&here);
+                    if top.is_some() && resolve & RESOLVE_NO_XDEV != 0 {
                         return Err(EXDEV);
                     }
                     if covered(&view, &here) {
-                        parts = leave(&mut view, &here, &mut root)?;
+                        at = leave(&mut view, &here, &mut root)?;
+                    } else if let Some(top) = top {
+                        at = top;
                     }
                     continue;
                 }
@@ -16967,8 +16922,7 @@ fn resolve_scoped(
                         return Err(EXDEV);
                     }
                     bound = None;
-                    parts = place;
-                    parts.pop();
+                    at = place.parent();
                     continue;
                 }
                 let up = view.as_ref().map_or(Up::Within, |at| at.up(&here));
@@ -16976,39 +16930,29 @@ fn resolve_scoped(
                     continue;
                 }
                 if up != Up::Within {
-                    parts = leave(&mut view, &here, &mut root)?;
-                    if parts.is_empty() || !scoped && parts == root {
+                    at = leave(&mut view, &here, &mut root)?;
+                    if at == b"/" || !scoped && at.shown() == root.shown() {
                         continue;
                     }
                 }
-                let here = join(&parts);
-                let parent = join(&parts[..parts.len() - 1]);
-                let crossed = || match &on {
-                    Some(on) => on.left(c, &here, &parent),
-                    None => mount_of(c, &parent) != mount_of(c, &here),
-                };
-                if resolve & RESOLVE_NO_XDEV != 0 && crossed() {
+                let parent = fs.up(&at).unwrap_or_else(|| at.parent());
+                if resolve & RESOLVE_NO_XDEV != 0 && mount_of(c, &parent) != mount_of(c, &at) {
                     return Err(EXDEV);
                 }
-                parts.pop();
-                if covered(&view, &parent) {
-                    parts = leave(&mut view, &parent, &mut root)?;
-                }
+                at = match covered(&view, &parent) {
+                    true => leave(&mut view, &parent, &mut root)?,
+                    false => parent,
+                };
                 continue;
             }
             _ => {}
         }
-        parts.push(part);
-        let mut candidate = join(&parts);
-        if covered(&view, &candidate) {
-            parts = leave(&mut view, &candidate, &mut root)?;
-            candidate = join(&parts);
+        at = here.join(&part);
+        if covered(&view, &at) {
+            at = leave(&mut view, &at, &mut root)?;
         }
-        let crossed = || match &on {
-            Some(on) => on.left(c, &here, &candidate),
-            None => mount_of(c, &candidate) != mount_of(c, &here),
-        };
-        if resolve & RESOLVE_NO_XDEV != 0 && crossed() {
+        let candidate = at.clone();
+        if resolve & RESOLVE_NO_XDEV != 0 && mount_of(c, &candidate) != mount_of(c, &here) {
             return Err(EXDEV);
         }
         let last = pending.iter().all(|p| p.is_empty());
@@ -17097,13 +17041,13 @@ fn resolve_scoped(
                     Some(path)
                 }
                 Some(Followed::File(_)) => None,
-                None => own_link_target(c, &file).map(Route::from_root),
+                None => match magic_link_directory(c, &file) {
+                    Some(Ok(led)) => Some(led),
+                    _ => own_link_target(c, &file).map(Route::from_root),
+                },
             };
             if resolve & RESOLVE_NO_XDEV != 0
-                && target.as_ref().is_none_or(|target| {
-                    let here = on.as_ref().map_or_else(|| mount_of(c, &here), |on| on.id);
-                    mount_of(c, target) != here
-                })
+                && (target.as_ref()).is_none_or(|target| mount_of(c, target) != mount_of(c, &here))
             {
                 return Err(EXDEV);
             }
@@ -17113,7 +17057,7 @@ fn resolve_scoped(
             if last {
                 break;
             }
-            parts = split(&target.ok_or(Errno::ENOTDIR)?);
+            at = target.ok_or(Errno::ENOTDIR)?.normalized()?;
             named = false;
             view = landed;
             bound = None;
@@ -17162,19 +17106,17 @@ fn resolve_scoped(
         } else {
             c.files.fs().follow_link(&candidate)?
         };
-        parts.pop();
+        at = at.parent();
         named = false;
         link_slash |= last && target.last() == Some(&b'/');
         if target.first() == Some(&b'/') {
             if resolve & RESOLVE_BENEATH != 0 {
                 return Err(EXDEV);
             }
-            // A scoped walk's root is where it started, on the same mount.
-            let elsewhere = || match &on {
-                Some(on) => !scoped && on.id != mount_of(c, &join(&root)),
-                None => mount_of(c, &join(&parts)) != mount_of(c, &join(&root)),
-            };
-            if resolve & RESOLVE_NO_XDEV != 0 && elsewhere() {
+            // A walk that has not asked for its root yet takes it for another
+            // mount's (`nd_jump_root`).
+            if resolve & RESOLVE_NO_XDEV != 0 && (!rooted || mount_of(c, &at) != mount_of(c, &root))
+            {
                 return Err(EXDEV);
             }
             if scoped {
@@ -17183,12 +17125,13 @@ fn resolve_scoped(
                 view = None;
                 bound = None;
             }
-            parts = root.clone();
+            rooted = true;
+            at = root.clone();
             InProc::see(&view);
         }
         pending.extend(target.split(|&b| b == b'/').rev().map(<[u8]>::to_vec));
     }
-    let mut p = join(&parts);
+    let mut p = at;
     let view = view.filter(|_| in_proc(&p));
     InProc::see(&view);
     if link_slash || crate::permissions::slash_after_name(raw) {
@@ -21002,7 +20945,16 @@ fn mount_of_a_gone_start(c: &Context<'_>, (dir, raw): Walk<'_>) -> Result<Option
     if path_stat(c, &Route::from_root(path.clone()), true).is_ok() {
         return Ok(None);
     }
-    Ok(WalkedMount::of(c, &from).map(|on| on.id))
+    // None for a mount that is nowhere in the caller's namespace.
+    let (id, unique) = match &from {
+        WalkFrom::Cwd(cwd) => (None, cwd.on),
+        WalkFrom::Descriptor(d) => (d.file.mount_held(), None),
+    };
+    let mounts = c.files.namespaced().mounts();
+    let own = mounts
+        .iter()
+        .find(|m| id == Some(m.id) || unique == Some(m.unique));
+    Ok(own.map(|m| m.id))
 }
 /// `rename` with a name in `/dev/mqueue`, as `do_renameat2` checks it:
 /// both directories are there, each path's walk may search its way

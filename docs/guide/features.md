@@ -11108,7 +11108,7 @@ one only with an `--allow-net`.
   data or its end, though `connect` returned at once. The seconds are kept
   as the timeouts of the SYN-ACK they take, and read as what those last: 1,
   3, 7, 15, 31, 63 and 127 for 1 to 7, and 120 more for each one past 7, at
-  most 255. After them the SYN-ACK goes again, and the client's answer
+  most 127. After them the SYN-ACK goes again, and the client's answer
   makes the connection one to accept. Once more connections wait for data
   than the backlog, the next is answered with a cookie, as on Linux with its
   default `tcp_syncookies`, and waits for nothing. An accepted socket reads

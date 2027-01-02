@@ -151,8 +151,8 @@ static void count(void) {
 }
 
 static void values(void) {
-    static const int seconds[] = {INT_MIN, -1,  0,   1,    2,     3,     4,     7,    8,
-                                  15,      127, 128, 1000, 29767, 29768, 29887, 29888, INT_MAX};
+    /* The most, 127 timeouts on the newest Linux, was 255 before. */
+    static const int seconds[] = {INT_MIN, -1, 0, 1, 2, 3, 4, 7, 8, 15, 127, 128, 1000, 14527};
     printf("seconds\n");
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     for (unsigned i = 0; i < sizeof seconds / sizeof *seconds; i++)
@@ -186,6 +186,8 @@ static void run(const char *what, int how, int seconds, int backlog) {
         break;
     case END:
         printf("  shutdown: %s\n", result(shutdown(peer, SHUT_WR)));
+        /* Long enough for its acknowledgement. */
+        usleep(300000);
         break;
     case RESET: {
         struct linger now = {.l_onoff = 1, .l_linger = 0};

@@ -3937,10 +3937,10 @@ impl State {
 /// How long each timeout of a SYN-ACK is, in seconds: twice the one before,
 /// from `TCP_TIMEOUT_INIT` to at most `TCP_RTO_MAX`.
 fn synack_timeouts() -> impl Iterator<Item = i32> {
-    (0..u8::MAX).map(|tries| (1 << tries.min(7)).min(120))
+    (0..127).map(|tries| (1 << tries.min(7)).min(120))
 }
-/// The timeouts of a SYN-ACK that `seconds` take, at most 255
-/// (`secs_to_retrans`).
+/// The timeouts of a SYN-ACK that `seconds` take, at most 127
+/// (`secs_to_retrans`, `MAX_TCP_SYNCNT`).
 fn timeouts_of(seconds: i32) -> u8 {
     let mut left = seconds;
     synack_timeouts()

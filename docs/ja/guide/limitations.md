@@ -122,6 +122,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ページを示します。ヒュージページもプロテクションキーも
   ないので、`THPeligible` はいつも 0 で、`ProtectionKey` はありません。
   `write` で埋めたホストのファイルのページはクリーンです（下の「`write` で埋めたページ」）。
+  `FALLOC_FL_PUNCH_HOLE` や `MADV_REMOVE` がファイルから取り除いたページは、ゼロのページとして
+  数え続けます。Linux は、次に触るまでそのエントリーを取り除きます。
 - **ヒュージページ**：hugetlbfs のプールは空で、増やせません。`/proc/sys/vm/nr_hugepages`
   （書き込む先）も `/sys/kernel/mm/hugepages` もなく、`sysfs` は `hugetlbfs` を並べますが
   マウントはできません（`ENODEV`）。1 GiB のページの `MAP_HUGETLB` と `SHM_HUGETLB` は

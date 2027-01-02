@@ -137,7 +137,10 @@ still follow 7.0 and are moving to master
   shows the same pages.
   `THPeligible` is always 0 and there is no `ProtectionKey`, as there are
   no huge pages and the CPU has no protection keys. A page of a host file
-  that `write` filled is clean (see "Pages `write` filled" below).
+  that `write` filled is clean (see "Pages `write` filled" below). A page that
+  `FALLOC_FL_PUNCH_HOLE` or `MADV_REMOVE` took out of a file is still counted,
+  as the zeros it reads as, where Linux takes its entries away until it is
+  touched again.
 - **Huge pages**: the pool of hugetlbfs is empty and cannot be filled. There
   is no `/proc/sys/vm/nr_hugepages` (so no write to it), no
   `/sys/kernel/mm/hugepages`, and `hugetlbfs` cannot be mounted (`ENODEV`),

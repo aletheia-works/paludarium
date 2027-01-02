@@ -14301,6 +14301,9 @@ impl FileHandle for DetachedRoot {
     fn cached_pages(&self, first: u64, last: u64) -> u64 {
         self.file.cached_pages(first, last)
     }
+    fn dirty_page(&self, index: u64) -> bool {
+        self.file.dirty_page(index)
+    }
     fn shmem_pages(&self) -> bool {
         self.file.shmem_pages()
     }

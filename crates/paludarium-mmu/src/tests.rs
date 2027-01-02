@@ -1286,6 +1286,98 @@ fn usage_splits_pss_by_what_each_page_is_as_smaps_account_does() {
     }
 }
 
+/// A shmem file of which the pages `dirty` were written by other ways than a
+/// mapping.
+struct KeptDirty {
+    shmem: bool,
+    dirty: u64,
+}
+
+impl PageSource for KeptDirty {
+    fn read_at(&self, _: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        buf.fill(0);
+        Ok(buf.len())
+    }
+    fn size(&self) -> Option<u64> {
+        Some(4 * PAGE_SIZE)
+    }
+    fn shmem(&self) -> bool {
+        self.shmem
+    }
+    fn stays_dirty(&self, offset: u64) -> bool {
+        self.shmem && offset == self.dirty * PAGE_SIZE
+    }
+}
+
+/// `smaps_account` takes a page for dirty by its folio: one that the file keeps
+/// dirty, and one that a store of any mapping changed, in a private mapping
+/// that shows it too.
+#[test]
+fn a_page_of_a_file_is_dirty_in_every_mapping_that_shows_it() {
+    for shmem in [true, false] {
+        let mut m = AddressSpace::new();
+        let source: Arc<dyn PageSource> = Arc::new(KeptDirty { shmem, dirty: 2 });
+        let pages = SharedPages::new().with_source(Arc::clone(&source));
+        let size = 4 * PAGE_SIZE;
+        let shared = m
+            .map_shared(None, size, Prot::READ_WRITE, MappingKind::File)
+            .unwrap();
+        m.share_pages(shared, size, &pages, 0, SharedWrites::Allowed)
+            .unwrap();
+        m.write(GuestAddr(shared.0 + PAGE_SIZE), b"x").unwrap();
+        let own = m
+            .map(None, size, Prot::READ_WRITE, MappingKind::File)
+            .unwrap();
+        m.back_with_cache(own, size, &pages, 0).unwrap();
+        for at in [shared, own] {
+            for page in 0..4 {
+                let at = GuestAddr(at.0 + page * PAGE_SIZE);
+                m.read(at, &mut [0]).unwrap();
+            }
+        }
+        let dirty = || {
+            [shared, own].map(|at| {
+                [0, 1, 2, 3].map(|page| {
+                    let at = at.0 + page * PAGE_SIZE;
+                    let usage = m.view().usage(at, at + PAGE_SIZE).unwrap();
+                    assert_eq!(usage.shared_clean + usage.shared_dirty, 1);
+                    usage.shared_dirty
+                })
+            })
+        };
+        let kept = u64::from(shmem);
+        assert_eq!(dirty(), [[0, 1, kept, 0]; 2], "shmem {shmem}");
+        pages.write_back(|_, _| Ok(())).unwrap();
+        assert_eq!(dirty(), [[0, 0, kept, 0]; 2], "shmem {shmem}");
+    }
+}
+
+/// Shared memory of no file has a page in shmem's page cache once any mapping
+/// touched it, a read too, and a fault beside it maps that page.
+#[test]
+fn a_fault_maps_a_page_around_it_that_was_only_read() {
+    let m = AddressSpace::new();
+    let pages = SharedPages::new();
+    let size = 4 * PAGE_SIZE;
+    let [first, second] = [0x10_0000, 0x20_0000].map(|at| {
+        let at = m
+            .map_shared(
+                Some(GuestAddr(at)),
+                size,
+                Prot::READ_WRITE,
+                MappingKind::Anonymous,
+            )
+            .unwrap();
+        m.share_pages(at, size, &pages, 0, SharedWrites::Allowed)
+            .unwrap();
+        at
+    });
+    m.read(first, &mut [0]).unwrap();
+    m.read(GuestAddr(second.0 + PAGE_SIZE), &mut [0]).unwrap();
+    let resident = |at: GuestAddr| m.view().usage(at.0, at.0 + size).unwrap().resident;
+    assert_eq!((resident(first), resident(second)), (1, 2));
+}
+
 /// Memory that every process of the machine maps, as the vDSO's.
 struct Vdso;
 

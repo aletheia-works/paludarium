@@ -1110,10 +1110,10 @@ fn memory_syscalls_map_protect_unmap_and_brk() {
         f.ret(nr::MMAP, &[0, 0, 3, anon_private, u64::MAX, 0]),
         errno(Errno::EINVAL)
     );
-    assert_eq!(
-        f.ret(nr::MMAP, &[0, 4096, 8, anon_private, u64::MAX, 0]),
-        errno(Errno::EINVAL)
-    );
+    // A bit of the protection that says nothing of it counts for nothing.
+    let other = f.ret(nr::MMAP, &[0, 4096, 8, anon_private, u64::MAX, 0]);
+    assert!(other < USER_ADDRESS_LIMIT && other.is_multiple_of(4096));
+    assert_eq!(f.ret(nr::MUNMAP, &[other, 4096]), 0);
     assert_eq!(f.ret(nr::MPROTECT, &[a + 1, 4096, 1]), errno(Errno::EINVAL));
     // brk.
     assert_eq!(f.ret(nr::BRK, &[0]), 0x20_0000);

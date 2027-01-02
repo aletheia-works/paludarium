@@ -3332,6 +3332,42 @@ fn veth_fixture() -> Fixture {
     }
     f
 }
+/// A device whose IPv6 is turned off leaves its groups, and joins them as it
+/// is turned on, each told of with that (`ipv6_mc_down`, `ipv6_mc_up`).
+#[test]
+fn a_turn_of_a_device_s_ipv6_tells_of_its_groups() {
+    let mut f = veth_fixture();
+    let hears = f.ret(41, [16, 0x803, 0, 0, 0, 0]);
+    // `RTNLGRP_IPV6_MCADDR`.
+    f.mem.write(GuestAddr(DATA), &38u32.to_le_bytes()).unwrap();
+    assert_eq!(f.ret(54, [hears, 270, 1, DATA, 4, 0]), 0);
+    let at = |f: &mut Fixture, millis: u64| {
+        let now = 10_000_000_000 + millis * 1_000_000;
+        f.host.now.store(now, Ordering::SeqCst);
+        let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+        deadlines.run(|| Some(now));
+    };
+    // Its link-local address joins its solicited-node group.
+    at(&mut f, 3_000);
+    netlink_replies(&mut f, hears);
+    for (text, kind, ms) in [(b"1", 57, 6_000), (b"0", 56, 9_000)] {
+        let path = b"/proc/sys/net/ipv6/conf/vb/disable_ipv6\0";
+        f.mem.write(GuestAddr(DATA), path).unwrap();
+        let fd = f.ret(257, [-100i64 as u64, DATA, 1, 0, 0, 0]);
+        f.mem.write(GuestAddr(DATA), text).unwrap();
+        assert_eq!(f.ret(1, [fd, DATA, 1, 0, 0, 0]), 1);
+        assert_eq!(f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
+        at(&mut f, ms);
+        let told = netlink_replies(&mut f, hears);
+        assert!(!told.is_empty(), "{kind}");
+        for message in told {
+            assert_eq!(
+                (message.0, &message.4[4..8]),
+                (kind, &1001u32.to_le_bytes()[..])
+            );
+        }
+    }
+}
 /// An anycast address `va` joins (`IPV6_JOIN_ANYCAST`) takes packets in
 /// by its route (`RTN_ANYCAST`), as a local one does
 /// (`ip6_rt_get_dev_rcu`): a datagram to it comes to a socket bound to

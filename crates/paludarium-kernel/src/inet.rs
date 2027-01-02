@@ -45,7 +45,6 @@ use crate::sockets::Filtered;
 pub(crate) const SIOCGIFFLAGS: u64 = 0x8913;
 pub(crate) const SIOCSIFFLAGS: u64 = 0x8914;
 pub(crate) const SIOCGIFINDEX: u64 = 0x8933;
-pub(crate) const SIOCGIFNAME: u64 = 0x8910;
 const AF_UNSPEC: u16 = 0;
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
@@ -833,9 +832,10 @@ impl Network {
                         .output4(ip, 0, 0, source4(from), keys, &order)
                         .map(Some),
                     IpAddr::V6(ip) => match self.route6(ip, from, (0, false), keys, now) {
-                        // An anycast address's route takes it in, as a
-                        // local one does (`ip6_rt_get_dev_rcu`).
-                        Ok((route, _)) if route.kind == Kind::Anycast => {
+                        // An anycast address's route takes it in, as does a
+                        // local one that covers an address no device has
+                        // (`ip6_rt_get_dev_rcu`).
+                        Ok((route, _)) if matches!(route.kind, Kind::Anycast | Kind::Local) => {
                             return if up {
                                 Ok(Dest::Here(to))
                             } else {
@@ -1442,7 +1442,7 @@ impl Network {
         if from.is_loopback() || to.is_loopback() {
             return Reach::Dropped;
         }
-        if !there.addresses_at(now).local6(to) {
+        if !there.addresses_at(now).takes6(to) {
             return Reach::Dropped;
         }
         // To a link-local address the answer goes out through the device
@@ -1482,7 +1482,8 @@ impl Network {
     /// with the device `oif` named (0 for none): its next hop must be an
     /// address of the end it comes in on, as neighbour discovery finds it
     /// ([`crate::interface::Addresses::nd_target`]), and this namespace must
-    /// have `from`, not tentative. An ICMPv6 error takes the hop of the
+    /// take what is for `from` in ([`crate::interface::Addresses::takes6`]). An
+    /// ICMPv6 error takes the hop of the
     /// packet it tells of (`icmp6_send`), and a listener's answer that of
     /// its request's random hash (`ip6_ecmp_set_mp_hash`).
     fn back6(
@@ -1504,7 +1505,7 @@ impl Network {
         let own = self.own_end(there, back)?;
         let hop = route.gateway.unwrap_or(from);
         let addresses = self.addresses_at(now);
-        (addresses.local6(from) && addresses.nd_target(own, hop)).then_some((back, own))
+        (addresses.takes6(from) && addresses.nd_target(own, hop)).then_some((back, own))
     }
     /// The address that answers an IPv4 datagram from `from` to `to` which
     /// came in here on the device `iif`, `IP_PKTINFO`'s `ipi_spec_dst`
@@ -2171,7 +2172,7 @@ impl Network {
                         }
                     }
                     // Its socket has gone.
-                    Some(Unsent::Refused(out, _)) => self.mib.icmp_unheard(out.v6, 1),
+                    Some(Unsent::Refused(out, ..)) => self.mib.icmp_unheard(out.v6, 1),
                     None => {}
                 }
             }
@@ -2400,10 +2401,31 @@ impl Network {
                 // Where the memory limit has no room for it, its process ends.
                 let _ = deliver(copies, from, bytes, (sent, page.as_ref()), leaving);
             }
-            None if refused => return Some(Unsent::Refused(out, icmp_ttl)),
+            None if refused => {
+                let teller = there.teller(to.ip(), from.ip(), now);
+                return Some(Unsent::Refused(out, icmp_ttl, teller));
+            }
             None => {}
         }
         None
+    }
+    /// The address that an ICMP error of this namespace comes from, which
+    /// tells `back` of a packet to `to`: `to` itself, but for an IPv6
+    /// address that is no device's nor an anycast one, as one that a local
+    /// route covers, the one that the route back gives (`icmp6_send`).
+    fn teller(&self, to: IpAddr, back: IpAddr, now: Option<u64>) -> IpAddr {
+        let order = self.devices().order();
+        let anycast = self.anycast6(to, now);
+        let addresses = self.addresses_at(now);
+        match (to, back) {
+            (IpAddr::V6(ip), IpAddr::V6(back))
+                if ip.to_ipv4_mapped().is_none() && !anycast && !addresses.local6(ip) =>
+            {
+                let flow = crate::interface::Flow6::default();
+                IpAddr::V6(addresses.source6_through(back, 0, &flow, &order))
+            }
+            _ => to,
+        }
     }
     /// Whether an ICMP error it sends out through a veth end at the host's
     /// monotonic `now` goes, as its limits let it
@@ -3101,6 +3123,9 @@ struct State {
     /// nothing once the socket holds another address
     /// ([`State::taken_absent`]).
     absent: Option<IpAddr>,
+    /// The host's address a connection off the loopback gave the socket,
+    /// which the namespace need not have, until a disconnect.
+    hosts: Option<IpAddr>,
     /// The address a disconnect kept without its port, which the next
     /// automatic bind takes.
     address: Option<IpAddr>,
@@ -3686,8 +3711,9 @@ enum Unsent {
     /// It waits for its neighbour, at the address given, until the time
     /// given ([`Reach::Unanswered`]).
     Waits(u64, IpAddr, Out),
-    /// Nobody takes its port, and ICMP's port unreachable comes back.
-    Refused(Out, u8),
+    /// Nobody takes its port, and ICMP's port unreachable comes back, with
+    /// the TTL and from the address given.
+    Refused(Out, u8, IpAddr),
 }
 /// How many bytes of datagrams, by their `truesize`, wait for one
 /// neighbour at most (`unres_qlen_bytes`): the oldest go
@@ -3697,8 +3723,8 @@ const UNRESOLVED_BYTES: usize = 212_992;
 #[derive(Clone, Copy)]
 enum Unreachable {
     /// No socket has the port (`ICMP_PORT_UNREACH`, `ICMPV6_PORT_UNREACH`),
-    /// from the destination.
-    Port,
+    /// from the address given ([`Network::teller`]).
+    Port(IpAddr),
     /// The neighbour gave up (`ICMP_HOST_UNREACH`, `ICMPV6_ADDR_UNREACH`),
     /// from this namespace's own address the datagram went from.
     Host(IpAddr),
@@ -3834,6 +3860,12 @@ impl State {
         let ip = self.absent?;
         let held = self.bound.map(|bound| bound.ip()).or(self.address);
         (held.map(plain) == Some(ip)).then_some(ip)
+    }
+    /// Whether its source is its route's or the host's, not one that its
+    /// namespace has to have.
+    fn routed_source(&self) -> bool {
+        let hosts = self.hosts.is_some() && self.hosts == self.bound.map(|b| b.ip());
+        self.device_source || hosts
     }
     /// The source a route from this socket is looked up with: the address
     /// it is bound to, unless that is one it sends from the route's source
@@ -4569,6 +4601,10 @@ impl InetSocket {
     fn random<const N: usize>(&self) -> [u8; N] {
         random(&*self.host)
     }
+    /// Whether it is of AF_INET.
+    pub(crate) fn is_v4(&self) -> bool {
+        self.family == Family::V4
+    }
     /// The network it was made in.
     pub(crate) fn network(&self) -> &Arc<Network> {
         &self.network
@@ -4961,7 +4997,7 @@ impl InetSocket {
         }
         let v4 = to.is_ipv4();
         let errno = match which {
-            Unreachable::Port => ECONNREFUSED,
+            Unreachable::Port(_) => ECONNREFUSED,
             Unreachable::Host(_) => EHOSTUNREACH,
             Unreachable::NoRoute(_) => ENETUNREACH,
         };
@@ -4971,8 +5007,7 @@ impl InetSocket {
             options.receive_errors6
         } {
             let (code, offender) = match which {
-                // The destination answers from the address it was sent to.
-                Unreachable::Port => (if v4 { 3 } else { 4 }, to.ip()),
+                Unreachable::Port(from) => (if v4 { 3 } else { 4 }, from),
                 Unreachable::Host(from) => (if v4 { 1 } else { 3 }, from),
                 Unreachable::NoRoute(from) => (0, from),
             };
@@ -5043,10 +5078,10 @@ impl InetSocket {
                     self.wait_for_neighbour(at, (out.index, hop), out);
                 }
             }
-            Some(Unsent::Refused(out, ttl)) => {
+            Some(Unsent::Refused(out, ttl, teller)) => {
                 let packet = IcmpPacket::about(&out.sent, ttl);
                 let device = (out.index as u32, packet);
-                self.unreachable(Unreachable::Port, out.to, &out.bytes, device);
+                self.unreachable(Unreachable::Port(teller), out.to, &out.bytes, device);
             }
             None => {}
         }
@@ -5377,15 +5412,13 @@ impl InetSocket {
             || s.stream.as_ref().is_none_or(|stream| !stream.unheard())
     }
     /// Whether a read that has some bytes takes no more: an error waits,
-    /// which the next call is to find, or the input is over and read.
-    fn spent(&self) -> bool {
-        let s = self.lock();
-        let Some(stream) = s.stream.as_ref() else {
-            return true;
-        };
+    /// which the next call is to find, the urgent mark is next, or the input
+    /// is over and read.
+    fn spent(s: &State, stream: &Stream) -> bool {
         let ready = stream.readiness();
         s.error.is_some()
             || ready.failed
+            || Self::joined(s).is_some_and(|(link, side)| link.urgent_state(side).2 == Some(0))
             || (stream.queued().0 == 0 && (s.read_shut || ready.read_closed))
     }
     /// `SO_PEEK_OFF`, as it is between two receives.
@@ -5433,7 +5466,7 @@ impl InetSocket {
         let to = match take {
             _ if at < 0 => return,
             Take::Look | Take::On(_) => at.saturating_add(count),
-            Take::Away => at.saturating_sub(count).max(0),
+            Take::Away | Take::More => at.saturating_sub(count).max(0),
             Take::Spliced | Take::Ahead => return,
         };
         self.peek_offset.store(to, Ordering::SeqCst);
@@ -5471,7 +5504,7 @@ impl InetSocket {
     /// `tcp_recvmsg`; a socket never connected is `ENOTCONN`. Whether the
     /// call `waits` matters to a UDP socket shut down for reading, and how
     /// many bytes of `buf` there is `room` to copy out to a UDP socket's
-    /// counters and to `SO_PEEK_OFF`.
+    /// counters, to `SO_PEEK_OFF` and to [`Take::More`].
     fn receive(
         &self,
         buf: &mut Target<'_>,
@@ -5502,6 +5535,9 @@ impl InetSocket {
         {
             return Ok(Received::bytes(0));
         }
+        if take == Take::More && Self::spent(&s, &stream) {
+            return Ok(Received::bytes(0));
+        }
         let ends = !peek && buf.len() > 0;
         let queued = stream.queued().0.saturating_sub(from);
         if s.read_shut && queued == 0 {
@@ -5509,7 +5545,17 @@ impl InetSocket {
             return Ok(Received::bytes(0));
         }
         // At least a byte, so that nothing queued yet still waits.
-        let buf = buf.sized(queued.max(1))?;
+        let mut buf = buf.sized(queued.max(1))?;
+        if take == Take::More && room < buf.len() {
+            let ahead = match Self::joined(&s) {
+                Some((link, side)) => link.read(side, &stream, buf, (Some(0), inline))?.0,
+                None => stream.peek_from(0, buf)?.0,
+            };
+            if ahead > room {
+                return Ok(Received::bytes(0));
+            }
+            buf = &mut buf[..ahead];
+        }
         let read = match Self::joined(&s) {
             Some((link, side)) => link.read(side, &stream, buf, (peek.then_some(from), inline)),
             None if peek => stream
@@ -5539,7 +5585,7 @@ impl InetSocket {
             }
             Err(e) if e == Errno::EAGAIN => Err(e),
             // The error is for the call after one that has bytes.
-            Err(_) if matches!(take, Take::On(_)) => Ok(Received::bytes(0)),
+            Err(_) if matches!(take, Take::On(_) | Take::More) => Ok(Received::bytes(0)),
             Err(_) => match s.take_error() {
                 Some(error) => Err(error),
                 None => Ok(Received::bytes(0)),
@@ -5570,6 +5616,16 @@ impl InetSocket {
             urgent: true,
             ..Received::bytes(count)
         })
+    }
+    /// A `send` of `bytes` with `MSG_OOB`, from where no task calls.
+    #[cfg(test)]
+    pub(crate) fn send_urgent(&self, bytes: &[u8]) -> Result<usize, Errno> {
+        let push = Push {
+            urgent: true,
+            ..Push::default()
+        };
+        self.send_ended(bytes, None, (push, None), (0, 0))
+            .map(|(n, _)| n)
     }
     /// Whether the next read is at the urgent mark, for `SIOCATMARK`.
     pub(crate) fn at_mark(&self) -> bool {
@@ -5856,11 +5912,13 @@ impl InetSocket {
                     if plain_to.is_ipv4()
                         && let Some(bound) = s.bound
                     {
-                        self.checked_source(bound, s.taken_absent().is_some(), &options)?;
+                        self.checked_source(bound, s.routed_source(), &options)?;
                     } else if plain_to.is_ipv4()
                         && !options.transparent
-                        && matches!(s.taken_absent(), Some(IpAddr::V4(_)))
-                        && self.bound_elsewhere(&s)
+                        && !s.device_source
+                        && let Some(ip) = s.address.map(plain).filter(IpAddr::is_ipv4)
+                        && !ip.is_unspecified()
+                        && self.elsewhere(Some(ip))
                     {
                         // The address a disconnect kept without its port
                         // is the source as well.
@@ -6258,7 +6316,7 @@ impl InetSocket {
     ) -> Result<u64, Errno> {
         let to = SocketAddr::new(plain(address.ip()), address.port());
         if to.is_ipv4() {
-            self.checked_source(bound, s.taken_absent().is_some(), options)?;
+            self.checked_source(bound, s.routed_source(), options)?;
         }
         // Bound to a broadcast or multicast address, the socket keeps it as
         // its name, which takes the datagrams (`__ip4_datagram_connect`
@@ -6346,7 +6404,10 @@ impl InetSocket {
                 } else {
                     None
                 };
-                let from = route.map_or(bound, |ip| SocketAddr::new(plain(ip), bound.port()));
+                let route = route.map(plain);
+                // One that an earlier connection gave stays the socket's.
+                s.hosts = route.or(s.hosts);
+                let from = route.map_or(bound, |ip| SocketAddr::new(ip, bound.port()));
                 self.ports().connect(&self.this, from, Some(to));
                 s.bound = Some(from);
                 s.peer = Some(address);
@@ -6365,22 +6426,23 @@ impl InetSocket {
     /// broadcast address and a group are `EINVAL`, and a subnet's
     /// broadcast address, which no device has, `ENETUNREACH`. So is any
     /// other address the namespace does not have, of an IPv4 socket too,
-    /// unless it is transparent (`FLOWI_FLAG_ANYSRC`): only for one that
-    /// `bind` took `absent` ([`State::taken_absent`]), so that every other
-    /// socket is checked as before.
+    /// unless it is transparent (`FLOWI_FLAG_ANYSRC`), whether it was there
+    /// as `bind` took it or not: but for a socket `routed` already, or whose
+    /// source is the route's.
     fn checked_source(
         &self,
         bound: SocketAddr,
-        absent: bool,
+        routed: bool,
         options: &Options,
     ) -> Result<(), Errno> {
         let IpAddr::V4(ip) = bound.ip() else {
             return Ok(());
         };
-        // Only of an address `bind` took absent. One that is here by now
-        // is one look, with no clock read: one whose time is over counts
-        // until the route's lookup, which comes next, takes it away.
-        let checked = absent && !options.transparent;
+        // One that is here is one look, with no clock read: one whose time is
+        // over counts until the route's lookup, which comes next, takes it
+        // away.
+        let named = !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast();
+        let checked = named && !routed && !options.transparent;
         if checked && !self.network.addresses().is_local4(ip) {
             let now = self.now();
             let here = self.network.addresses_at(now).is_local4(ip);
@@ -6934,10 +6996,16 @@ impl InetSocket {
             && named.is_none()
             && let Some(bound) = s.bound
         {
-            // One sent as connected goes by the route `connect` found, though
-            // the socket is no longer transparent. One that waited is
-            // checked as it is pushed, as any other is.
-            self.checked_source(bound, !connected && s.taken_absent().is_some(), &options)?;
+            // One sent as connected from an address that was never here goes
+            // by the route `connect` found, though the socket is no longer
+            // transparent, and one that waited is checked as it is pushed. An
+            // address that goes takes a connected socket's route with it, but
+            // not that of a datagram that waits.
+            let routed = match s.taken_absent() {
+                Some(_) => connected,
+                None => s.routed_source() || matches!(step, Step::Push(..)),
+            };
+            self.checked_source(bound, routed, &options)?;
         }
         // The size of its segments: a corked one's first send's, else
         // `UDP_SEGMENT`'s control message's, else the socket's. A datagram
@@ -7432,7 +7500,7 @@ impl InetSocket {
                 self.network.mib.icmp_in(v6, dest_unreach(v6), 1);
                 let packet = IcmpPacket::about(&sent, self.network.stack_ttl(v6, lo, 0));
                 let device = (crate::netdev::LOOPBACK_OIF, packet);
-                self.unreachable(Unreachable::Port, dest, bytes, device);
+                self.unreachable(Unreachable::Port(dest.ip()), dest, bytes, device);
                 return Ok(bytes.len());
             }
             // The stub's answer too goes to that address, not to the socket.
@@ -8068,7 +8136,11 @@ impl InetSocket {
                 let here = self.network.addresses_at(now).is_local4(ip);
                 !here && !self.network.broadcast4(ip, now)
             }
-            ip @ IpAddr::V6(_) => !ip.is_multicast() && !self.network.is_local(ip, self.now()),
+            IpAddr::V6(ip) => {
+                let now = self.now();
+                let addresses = self.network.addresses_at(now);
+                !addresses.takes6(ip) && !ip.is_multicast()
+            }
         })
     }
     /// Whether `s` sends from an address its namespace does not have that
@@ -9957,8 +10029,10 @@ impl InetSocket {
     fn keep_locked(&self, s: &mut State, old: &State) {
         // Carried as it is: it says nothing of another address.
         s.absent = old.absent;
+        s.hosts = None;
         let Some(bound) = old.bound else {
             s.address = old.address;
+            s.device_source = old.device_source;
             return;
         };
         let ip = if old.address_locked {
@@ -12551,6 +12625,16 @@ impl Target<'_> {
             Target::Grow(_, cap) => *cap,
         }
     }
+    /// This one with room for `count` bytes at most.
+    fn first(&mut self, count: usize) -> Target<'_> {
+        match self {
+            Target::Slice(buf) => {
+                let count = count.min(buf.len());
+                Target::Slice(&mut buf[..count])
+            }
+            Target::Grow(buf, cap) => Target::Grow(buf, count.min(*cap)),
+        }
+    }
     /// The buffer for a receive of `available` bytes at most: all of the
     /// caller's, or a grown one of that many, within the cap; `ENOMEM` when
     /// there is no memory for that.
@@ -12574,6 +12658,9 @@ impl Target<'_> {
 enum Take {
     /// Takes it, and `SO_PEEK_OFF` moves back.
     Away,
+    /// Takes it for a read that has some bytes: nothing where it ends with
+    /// those ([`InetSocket::spent`]), nor what it cannot copy out whole.
+    More,
     /// Takes it as a splice does.
     Spliced,
     /// Leaves it, starting from `SO_PEEK_OFF`, which moves on: `MSG_PEEK`.
@@ -12624,7 +12711,9 @@ pub(crate) fn splice(
 /// ([`InetSocket::receive_datagram`]), but a peek leaves it. Stream data
 /// that runs past it stays, as `tcp_recvmsg_locked` takes an skb only once
 /// it is copied; the received data counts here as one skb, as loopback's
-/// small segments coalesce. A stream read takes at most `room` bytes. Gives
+/// small segments coalesce. A stream read takes at most `room` bytes; one
+/// that goes on for more ends with what it has where the rest runs past it.
+/// Gives
 /// whether the copy faults, when the call gives `EFAULT` after the bytes up
 /// to the fault ([`fault_copied`]).
 /// It takes at most `len` bytes, into `buf` grown to what it takes
@@ -12659,7 +12748,7 @@ fn receive_in_part(
     if socket.datagram || peek {
         return Ok((received, false));
     }
-    let mut target = Target::Grow(buf, room);
+    let mut target = Target::Grow(buf, len);
     let how = (take, room);
     Ok((receive(c, file, socket, &mut target, flags, how)?, false))
 }
@@ -12773,8 +12862,8 @@ fn wait_marked<T>(
 /// above 1, as `tcp_recvmsg` does: it goes on until it has `target` bytes,
 /// the mark or the buffer's length, or with `MSG_WAITALL` the buffer's
 /// length, unless the input ends, it reaches the urgent mark, an error
-/// waits, its time is up or it does not wait. An error that comes once it
-/// has bytes stays for the next call.
+/// waits, what comes runs past `room`, its time is up or it does not wait.
+/// An error that comes once it has bytes stays for the next call.
 fn receive_marked(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
@@ -12784,10 +12873,9 @@ fn receive_marked(
     (dontwait, wait): (bool, crate::sockets::Wait),
 ) -> Result<Received, Errno> {
     let waits = !dontwait && !socket.nonblocking();
-    let how = (Take::Away, false);
     let wait = (dontwait, wait);
     let mut received = wait_marked(c, file, socket, wait, || {
-        socket.receive(buf, how, waits, room)
+        socket.receive(&mut buf.first(room), (Take::Away, false), waits, room)
     })?;
     // One buffer for the rest, grown again on each turn.
     let mut more_bytes = Vec::new();
@@ -12796,14 +12884,12 @@ fn receive_marked(
             Target::Slice(buf) => Target::Slice(&mut buf[received.count..]),
             Target::Grow(_, cap) => Target::Grow(&mut more_bytes, *cap - received.count),
         };
+        let room = room.saturating_sub(received.count);
         let more = wait_marked(c, file, socket, wait, || {
-            if socket.spent() {
-                return Ok(None);
-            }
-            socket.receive(&mut rest, how, waits, room).map(Some)
+            socket.receive(&mut rest, (Take::More, false), waits, room)
         });
         match more {
-            Ok(Some(more)) if more.count > 0 => {
+            Ok(more) if more.count > 0 => {
                 if let Target::Grow(buf, _) = buf {
                     join_rest(
                         buf,
@@ -12826,7 +12912,7 @@ fn receive_marked(
 /// input ends or the read reaches the urgent mark, a peek too
 /// ([`InetSocket::peeked_all`]), and `MSG_OOB` takes the urgent byte (UDP
 /// ignores it, as Linux's `udp_recvmsg`). `room` is
-/// [`InetSocket::receive`]'s. A peek for all whose further bytes run past
+/// [`InetSocket::receive`]'s. A receive for all whose further bytes run past
 /// it ends with those before them.
 fn receive(
     c: &mut Context<'_>,
@@ -12856,7 +12942,11 @@ fn receive(
         }
     }
     let mut received = crate::files::wait_for_read_until(c, file, dontwait, wait, || {
-        socket.receive(buf, how, waits, room)
+        if take == Take::Away && !socket.datagram {
+            socket.receive(&mut buf.first(room), how, waits, room)
+        } else {
+            socket.receive(buf, how, waits, room)
+        }
     })?;
     if socket.datagram || flags & MSG_WAITALL == 0 || take == Take::Ahead {
         return Ok(received);
@@ -12879,7 +12969,7 @@ fn receive(
             })
         } else {
             crate::files::wait_for_read_until(c, file, dontwait, wait, || {
-                socket.receive(&mut rest, (take, false), waits, room)
+                socket.receive(&mut rest, (Take::More, false), waits, room)
             })
         };
         match more {

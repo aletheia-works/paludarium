@@ -4965,12 +4965,24 @@ fn sys_mremap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     if grows > 0 {
         crate::shared_memory::reaches(c, addr, None, align(new_len));
     }
-    match c
-        .mem
-        .remap_locking(GuestAddr(addr), old_len, new_len, how, lock_limit)
-    {
+    let mut moves = Vec::new();
+    let result = c.mem.remap_locking(
+        GuestAddr(addr),
+        old_len,
+        new_len,
+        how,
+        lock_limit,
+        &mut moves,
+    );
+    // Several VMAs, each with its policy, and those before one that failed.
+    for &(from, to, len) in &moves {
+        c.group.numa().moved(from, len, to, len, keep_old);
+    }
+    match result {
         Ok(at) => {
-            c.group.numa().moved(addr, old_len, at.0, new_len, keep_old);
+            if moves.is_empty() {
+                c.group.numa().moved(addr, old_len, at.0, new_len, keep_old);
+            }
             events.deliver(c, addr, at.0, keep_old);
             // A locked VMA that grew has the new part brought in
             // (`populate_expand`, `mm_populate`).
@@ -5006,7 +5018,18 @@ impl RemapEvents {
         let (mut early, mut left, mut late) =
             (Events::default(), Events::default(), Events::default());
         let fixed = how.fixed && how.may_move;
-        if fixed {
+        // Several VMAs that move leave what is between their new places.
+        let pieces = c.mem.remap_pieces(GuestAddr(addr), old_len, new_len, how);
+        for &(from, len) in &pieces {
+            if let Some(to) = how.new_addr.0.checked_add(from - addr)
+                && let Some(end) = to.checked_add(len)
+            {
+                unmap(&view, to, end, &mut early);
+            }
+        }
+        if !pieces.is_empty() {
+            // None of them is one of a `userfaultfd`.
+        } else if fixed {
             if let Some(end) = how.new_addr.0.checked_add(new_len) {
                 unmap(&view, how.new_addr.0, end, &mut early);
             }

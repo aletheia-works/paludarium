@@ -1907,14 +1907,19 @@ kernel.
 - `mremap` grows a mapping in place when the pages after it are free, and
   otherwise moves it with its contents under `MREMAP_MAYMOVE`; `MREMAP_FIXED`
   and `MREMAP_DONTUNMAP` work too. Shared memory stays shared with a `fork`ed
-  process when it moves. Shared anonymous memory and a System V segment keep the
-  size they were made with: a mapping that grows past it, or that
-  `remap_file_pages` moves over, gives `SIGBUS` there. A file mapping grows over more of the file, whose
-  pages it reads when they are first touched, and moving a range that spans
-  several mappings with `MREMAP_FIXED`, which recent Linux allows, gives
-  `EFAULT`. The rings of AIO, `io_uring` and perf events are fixed mappings
-  (`VM_DONTEXPAND`): they do not grow (`EFAULT`) or stay behind a move
-  (`MREMAP_DONTUNMAP`, `EINVAL`), and an AIO ring moves only whole, as
+  process when it moves. Shared anonymous memory and a System V segment keep
+  the size they were made with: a mapping that grows past it, or that
+  `remap_file_pages` moves over, gives `SIGBUS` there. A file mapping grows
+  over more of the file, whose
+  pages it reads when they are first touched. With `MREMAP_FIXED` and the
+  length kept, a range of several mappings moves as one (Linux 6.17): each
+  lands as far from the others as it was, and what lies at the new place
+  between them stays. A range that starts in a gap is `EFAULT`, and so is a
+  mapping among others that a `userfaultfd` has, or that is an `io_uring`
+  ring's or a BPF map's; one that is sealed is `EPERM`; those before it have
+  moved by then. The rings of AIO, `io_uring` and perf events are fixed
+  mappings (`VM_DONTEXPAND`): they do not grow (`EFAULT`) or stay behind a
+  move (`MREMAP_DONTUNMAP`, `EINVAL`), and an AIO ring moves only whole, as
   Linux master's `aio_ring_mremap` has it (`EINVAL` once the target is
   free and what a shrink drops is gone), with its context.
 

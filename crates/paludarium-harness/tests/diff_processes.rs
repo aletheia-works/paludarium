@@ -1343,6 +1343,7 @@ mod linux {
         // Makes IPC and network namespaces of its own, for the namespace's default limits, and
         // becomes an unprivileged user.
         mqueue_wait => ("mqueue-wait", "mqueue", root),
+        mremap_several => ("mremap-several", "mremap-several"),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         multicast_groups => ("multicast-groups", "multicast-groups", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

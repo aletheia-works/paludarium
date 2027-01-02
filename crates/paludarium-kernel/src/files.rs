@@ -681,6 +681,42 @@ impl Default for Files {
 pub(crate) struct Root {
     path: Vec<u8>,
     fs: Arc<dyn FileSystem>,
+    /// Whether it is the directory found from a start, on the mount that
+    /// [`OnMounts`] tells, and not what its path leads to.
+    from_start: bool,
+}
+impl Root {
+    /// The root at `place`, as `machine` shows it: none for the machine's own
+    /// by its path, `EINVAL` where the filesystem cannot keep to one.
+    fn at(machine: &Arc<dyn FileSystem>, place: Route) -> Result<Option<Self>, Errno> {
+        let from_start = place.keeps_start();
+        if place == b"/" && !from_start {
+            return Ok(None);
+        }
+        let fs = Walks::new(Arc::clone(machine)).rooted(&place);
+        Ok(Some(Self {
+            fs: fs.ok_or(Errno::EINVAL)?,
+            path: place.into_shown(),
+            from_start,
+        }))
+    }
+    /// The place of the last root, now at `path`, once a change moved it or its
+    /// mount: on the mount `on`, as before, where it was found from a start and
+    /// that mount still has it, else its path.
+    fn moved(
+        last: Option<&Self>,
+        on: Option<u64>,
+        there: &paludarium_vfs::NamespacedFs,
+        path: Vec<u8>,
+    ) -> Route {
+        let mount = last
+            .filter(|root| root.from_start)
+            .and_then(|_| there.mount_above(on?, &path));
+        match mount {
+            Some(mount) => Route::on(mount, path),
+            None => Route::from_root(path),
+        }
+    }
 }
 /// The mount a working directory or a root left, once a rename through
 /// another mount moved it out of the root of the mount it was entered
@@ -991,14 +1027,18 @@ impl FilesView {
         // A call of another thread reads the working directory and the mount
         // it is on together ([`Files::current_cwd`]).
         let _entering = entering.lock().unwrap_or_else(PoisonError::into_inner);
-        let machine = Arc::clone(&space.lock().unwrap_or_else(PoisonError::into_inner).machine);
-        let fs = if root == b"/" {
-            Arc::clone(&machine)
-        } else {
-            match machine.rooted(&root) {
-                Some(fs) => fs,
-                None => return,
-            }
+        let (machine, there) = {
+            let space = space.lock().unwrap_or_else(PoisonError::into_inner);
+            (Arc::clone(&space.machine), Arc::clone(&space.namespaced))
+        };
+        // One found from a start stays on its mount, unless that is elsewhere:
+        // `pivot_root` puts the old root's users on the new one.
+        let root = {
+            let fs = locked();
+            Root::moved(fs.root.as_ref(), fs.on.root, &there, root)
+        };
+        let Ok(new) = Root::at(&machine, root.clone()) else {
+            return;
         };
         // A move leaves each on the mount it was on, which its hold names
         // already; its new path may not, as the topmost mount there can be
@@ -1006,22 +1046,19 @@ impl FilesView {
         let stays = how == Relocation::Move;
         // Failfs's root is on no mount of the namespace, which keeps it.
         let failfs_root = self.root_in_failfs();
+        let root_mount = || Walks::new(Arc::clone(&machine)).held_mount(&root, true);
         let root_on = (how == Relocation::Pivot && !failfs_root)
-            .then(|| machine.mount_unique(&root))
+            .then(|| root_mount().map(|mount| mount.unique()))
             .flatten();
         let holds = self.fs_holds.upgrade().filter(|_| !stays);
         if let Some(holds) = holds.as_ref().filter(|_| !failfs_root) {
-            let pin = machine.held_mount(&root, true).map(|mount| mount.pin());
+            let pin = root_mount().map(|mount| mount.pin());
             let mut holds = holds.lock().unwrap_or_else(PoisonError::into_inner);
             let last = std::mem::replace(&mut holds.root_pin, pin);
             drop(holds);
             drop(last);
         }
         if !failfs_root {
-            let new = (root != b"/").then(|| Root {
-                path: root,
-                fs: Arc::clone(&fs),
-            });
             let last = std::mem::replace(&mut locked().root, new);
             drop(last);
         }
@@ -1516,7 +1553,8 @@ impl Files {
     /// Sees the filesystem through `table`, for every task that shares the
     /// working directory: the root and the working directory stay at their
     /// paths, now on that table's mounts, as `copy_mnt_ns` and
-    /// `mntns_install` move `fs->root` and `fs->pwd`.
+    /// `mntns_install` move `fs->root` and `fs->pwd`. A root found from a start
+    /// is on the copy of its mount.
     pub(crate) fn set_mount_table(&self, table: Arc<paludarium_vfs::MountTable>) {
         let _setting = self.caches.setting_path();
         let _entering = self.entering();
@@ -1527,11 +1565,18 @@ impl Files {
             let lower = Arc::clone(&space.lower);
             *space = Space::new(lower, Arc::clone(&table), &self.caches);
         }
-        let root = self.root();
+        let there = self.namespaced();
+        let root = {
+            let fs = self.fs_struct();
+            let copy = fs.on.root.and_then(|on| table.copy_of(on));
+            let on = copy.map(|copy| copy.unique());
+            let path = (fs.root.as_ref()).map_or_else(|| b"/".to_vec(), |root| root.path.clone());
+            Root::moved(fs.root.as_ref(), on, &there, path)
+        };
         if self.root_in_failfs() {
             // Failfs's root stays, seen now through the new table's mounts.
             let _ = self.enter_failfs_root();
-        } else if root == b"/" {
+        } else if root == b"/" && !root.keeps_start() {
             // By its path, as any other is set below.
             self.put_root(None);
             let machine = self.machine_fs();
@@ -1548,7 +1593,7 @@ impl Files {
                 drop(last);
             }
         } else {
-            let _ = self.set_root(root);
+            let _ = self.set_root_back(root, false);
         }
         let cwd = self.fs_struct().cwd.clone();
         // One in failfs stays there: failfs is in no mount namespace.
@@ -1714,17 +1759,12 @@ impl Files {
             .as_ref()
             .map(paludarium_vfs::MountPin::unique)
     }
-    /// Makes the directory at the resolved `path` the root, for every task
-    /// that shares it (`set_fs_root`); `EINVAL` where the filesystem cannot
-    /// keep to one.
-    pub(crate) fn set_root(&self, path: Vec<u8>) -> Result<(), Errno> {
-        self.set_root_back(Route::from_root(path), false)
-    }
-    /// [`Self::set_root`] of the place `root`, and with `back` the root is in
-    /// the mount it is on again ([`Left`]), which is seen together with the new
-    /// root. One that keeps the start of its walk is the directory found from
-    /// there, on its mount, and paths from it start in that one; any other is
-    /// its path.
+    /// Makes the directory at the resolved place `root` the root, for every task
+    /// that shares it (`set_fs_root`); `EINVAL` where the filesystem cannot keep
+    /// to one. With `back` the root is in the mount it is on again ([`Left`]),
+    /// which is seen together with the new root. One that keeps the start of its
+    /// walk is the directory found from there, on its mount, and paths from it
+    /// start in that one; any other is its path.
     fn set_root_back(&self, root: Route, back: bool) -> Result<(), Errno> {
         let machine = Walks::new(self.machine_fs());
         let held = machine.held_mount(&root, true);
@@ -1734,13 +1774,7 @@ impl Files {
             Some(on) if root.keeps_start() => Route::on(on, root.into_shown()),
             _ => root,
         };
-        let root = if root == b"/" && !root.keeps_start() {
-            None
-        } else {
-            let fs = machine.rooted(&root).ok_or(Errno::EINVAL)?;
-            let path = root.into_shown();
-            Some(Root { path, fs })
-        };
+        let root = Root::at(&self.machine_fs(), root)?;
         let last = {
             let mut fs = self.fs_struct();
             if back {
@@ -1764,6 +1798,7 @@ impl Files {
         self.put_root(Some(Root {
             path: b"/".to_vec(),
             fs,
+            from_start: false,
         }));
         self.starts_changed();
         self.put_root_pin(None);
@@ -21392,7 +21427,10 @@ impl Renaming {
             };
             // No mount namespace is entered meanwhile: the caller keeps the
             // paths from being set ([`crate::page_cache::PageCaches::moving_paths`]).
-            let machine = Arc::clone(&space.lock().unwrap_or_else(PoisonError::into_inner).machine);
+            let (machine, there) = {
+                let space = space.lock().unwrap_or_else(PoisonError::into_inner);
+                (Arc::clone(&space.machine), Arc::clone(&space.namespaced))
+            };
             // The working directory, the root and what each left are of one
             // moment for a reader, from the first change to the last.
             let mut locked = cell.lock().unwrap_or_else(PoisonError::into_inner);
@@ -21408,15 +21446,13 @@ impl Renaming {
             if !follow(&mut at, &mut fs.left.root, moves) {
                 continue;
             }
-            let last = if at == b"/" {
-                fs.root.take()
-            } else if let Some(rooted) = machine.rooted(&at) {
-                fs.root.replace(Root {
-                    path: at,
-                    fs: rooted,
-                })
-            } else {
-                None
+            // A rename leaves it on its mount, whatever covers that, unless it
+            // is out of that mount's root now.
+            let on = fs.on.root.filter(|_| fs.left.root.is_none());
+            let place = Root::moved(fs.root.as_ref(), on, &there, at);
+            let last = match Root::at(&machine, place) {
+                Ok(root) => std::mem::replace(&mut fs.root, root),
+                Err(_) => None,
             };
             // The old root is let go of with nothing locked.
             drop(locked);

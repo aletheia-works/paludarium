@@ -8,6 +8,9 @@ use paludarium_types::Errno;
 
 use crate::{FileSystem, HeldMount, MountPin, MountPoint, ReadOnly, StepUp};
 
+/// The place of a directory on its mount, and a name in it.
+type Held<'a> = (Vec<u8>, &'a [u8]);
+
 /// Where the walk of a [`Route`]'s path starts.
 #[derive(Clone)]
 enum Start {
@@ -568,12 +571,12 @@ impl<F: OfFiles> Walks<F> {
             .files()
             .below_either(&on, [&from.0, &to.0])
             .ok_or(EXDEV)?;
-        let named = |(at, name): (Vec<u8>, &[u8])| Route::from_root(at).join(name).into_shown();
+        let named = |(at, name): Held<'_>| Route::from_root(at).join(name).into_shown();
         call(&*fs, &named(from), &named(to))
     }
     /// The directory that holds the last name of `route`, by its mount and its
     /// place there, and that name with the slashes after it.
-    fn held_name<'a>(&self, route: &'a Route) -> Result<(HeldMount, (Vec<u8>, &'a [u8])), Errno> {
+    fn held_name<'a>(&self, route: &'a Route) -> Result<(HeldMount, Held<'a>), Errno> {
         let end = route.path.iter().rposition(|&b| b != b'/').unwrap_or(0);
         let slash = route.path[..end].iter().rposition(|&b| b == b'/');
         let name = slash.map_or(0, |at| at + 1);

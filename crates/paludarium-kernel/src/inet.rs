@@ -7274,7 +7274,16 @@ impl InetSocket {
                 Some(_) => connected,
                 None => s.routed_source() || matches!(step, Step::Push(..)),
             };
-            self.checked_source(bound, routed, &options)?;
+            if let Err(error) = self.checked_source(bound, routed, &options) {
+                // The route kept went with the address (`sk_dst_check`).
+                if connected
+                    && !plain_to.ip().is_multicast()
+                    && options.route_scope(dont_route) != crate::interface::SCOPE_LINK
+                {
+                    s.kept4 = None;
+                }
+                return Err(error);
+            }
         }
         // The size of its segments: a corked one's first send's, else
         // `UDP_SEGMENT`'s control message's, else the socket's. A datagram

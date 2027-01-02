@@ -2680,10 +2680,10 @@ impl Files {
             let known = led.iter().find_map(|(read, led)| {
                 let rest = p.strip_prefix(&read[..])?;
                 (rest.is_empty() && !led.is_empty() || rest.first() == Some(&b'/'))
-                    .then(|| [led, rest].concat())
+                    .then(|| led.clone().followed_by(rest))
             });
             p = match known {
-                Some(known) => Route::from_root(known),
+                Some(known) => known,
                 None if unknown => return Err(p),
                 None => return Ok(p),
             };
@@ -4041,18 +4041,19 @@ fn named_from(c: &Context<'_>, dir: u64, raw: &[u8]) -> Result<Route, Errno> {
         {
             return Err(Errno(40)); // ELOOP
         }
-        let (path, led) = led_by_magic_links(c, &at.place, &p[end..])?.ok_or(Errno::ENOENT)?;
+        let place = on_its_mount(&namespaced, &p.prefix(end), &at, at.place.clone());
+        let (path, led) = led_by_magic_links(c, &place, &p[end..])?.ok_or(Errno::ENOENT)?;
         // After a link to `/`, the slash is the one before the next name.
         let to_root = led == 1 && path.get(1).is_some_and(|&b| b != b'/');
         let led = if to_root { 0 } else { led };
         let read = p[..p.len() - (path.len() - led)].to_vec();
-        let led = path[..led].to_vec();
+        let led = path.prefix(led);
         c.files.led.borrow_mut().push((read, led));
     }
     Err(Errno(40)) // ELOOP
 }
 /// The start of a path and where it leads ([`Files::led`]).
-type LedWay = (Vec<u8>, Vec<u8>);
+type LedWay = (Vec<u8>, Route);
 /// For [`named_from`], once the way led on to `p`: where the names before the first
 /// `.` or `..` lead when that is past a link of the kernel's own `/proc`
 /// (`/proc/self/cwd/a/..`), with those names. A way that comes to that `/proc` by a
@@ -4070,7 +4071,7 @@ fn led_by_own_links(c: &Context<'_>, p: &Route) -> Result<Option<LedWay>, Errno>
             .filter(|&i| i == p.len() || p[i] == b'/')
             .find_map(|i| {
                 let at = generated_dots(c, &p.prefix(i)).ok()?;
-                (at != p[..i] && in_proc(&at)).then(|| (p[..i].to_vec(), at.into_shown()))
+                (at != p[..i] && in_proc(&at)).then(|| (p[..i].to_vec(), at))
             }));
     }
     let before = &p[..dot];
@@ -4173,7 +4174,9 @@ fn parent_named_through(c: &Context<'_>, dir: u64, raw: Vec<u8>) -> Result<Route
         return Ok(p);
     }
     // The caller asks whether the mounts let those links be followed.
-    through_to_name_by(c, dotted.into_shown(), through_links_of).map(Route::from_root)
+    let through = through_to_name_by(c, dotted.into_shown(), through_links_of)?;
+    let below = c.files.jumped_below(&through);
+    Ok(below.unwrap_or_else(|| Route::from_root(through)))
 }
 /// `EOPNOTSUPP` for a walk of `p` that follows a link in `/dev` from
 /// failfs's root: each one's target is absolute, and starts again at a
@@ -19716,19 +19719,14 @@ fn generated_target_as(
     }
     Ok(target)
 }
-/// The directory that `path`'s last name is in.
-fn parent_of(path: &[u8]) -> &[u8] {
-    let slash = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
-    if slash == 0 { b"/" } else { &path[..slash] }
-}
 /// [`crate::permissions::Walked::led`] of a call: as the call's own walk goes
 /// on ([`through_generated_links`]), so that the directories and the file it
 /// comes to are the ones that are checked.
 pub(crate) fn led_by_magic_links(
     c: &Context<'_>,
-    at: &[u8],
+    at: &Route,
     rest: &[u8],
-) -> Result<Option<(Vec<u8>, usize)>, Errno> {
+) -> Result<Option<(Route, usize)>, Errno> {
     // The first links that lead out are a process's (`/proc/self/cwd`), and the last
     // name is the call's own: no walk to a name above them need be looked at.
     let above = |at: &[u8]| at.iter().filter(|&&b| b == b'/').count() < 4;
@@ -19740,9 +19738,7 @@ pub(crate) fn led_by_magic_links(
         (at.to_vec(), crate::proc_mounts::current())
     } else {
         let namespaced = c.files.namespaced();
-        let Some(shown) =
-            namespaced.generated_in(&c.files.root_place(), &Route::from_root(at), false)
-        else {
+        let Some(shown) = namespaced.generated_in(&c.files.root_place(), at, false) else {
             return Ok(None);
         };
         // The walk ends at a link that this mount refuses, and searches nothing
@@ -19772,47 +19768,47 @@ pub(crate) fn led_by_magic_links(
 /// where the links before it have led.
 fn led_on(
     c: &Context<'_>,
-    at: &[u8],
+    at: &Route,
     file: &[u8],
     rest: &[u8],
-) -> Result<Option<(Vec<u8>, usize)>, Errno> {
+) -> Result<Option<(Route, usize)>, Errno> {
     let whole = [file, rest].concat();
     let Some((start, end)) = first_dot(&whole) else {
         return past_magic_link(c, whole);
     };
     // The names before the dot, and the dot with what comes after it.
     let (before, dot, after) = (&whole[..start], &whole[start + 1..end], &whole[end..]);
-    let go_on = |mut path: Vec<u8>, rest: &[u8]| {
+    let go_on = |path: Route, rest: &[u8]| {
         let led = path.len();
-        path.extend_from_slice(rest);
-        Some((path, led))
+        Some((path.followed_by(rest), led))
     };
-    if let Some((mut path, led)) = past_magic_link(c, before.to_vec())? {
-        path.extend_from_slice(&whole[start..]);
-        return Ok(Some((path, led)));
+    if let Some((path, led)) = past_magic_link(c, before.to_vec())? {
+        return Ok(Some((path.followed_by(&whole[start..]), led)));
     }
-    let directory = generated_directory(c, &Route::from_root(before), 0)?.into_shown();
+    let directory = generated_directory(c, &Route::from_root(before), 0)?;
     if !Generated::of(&directory).kernels() {
         return Ok(go_on(directory, &whole[start..]));
     }
     // In a mount that shows it at another place, the directory is there.
-    let place = match at == file {
+    let mut place = match at == file {
         true => directory,
         false => {
             let named = if start < file.len() {
-                &at[..at.len() - (file.len() - start)]
+                at.prefix(at.len() - (file.len() - start))
             } else {
-                &[at, &whole[file.len()..start]].concat()
+                at.clone().followed_by(&whole[file.len()..start])
             };
-            generated_place(c, &Route::from_root(named), true).map_or(directory, |(_, place)| place)
+            match generated_place(c, &named, true) {
+                Some((_, place)) if named == place => named,
+                Some((_, place)) => Route::from_root(place),
+                None => directory,
+            }
         }
     };
-    let next = if dot == b".." && place != c.files.root() {
-        parent_of(&place).to_vec()
-    } else {
-        place
-    };
-    Ok(go_on(next, after))
+    if dot == b".." && place != c.files.root() {
+        place.climb();
+    }
+    Ok(go_on(place, after))
 }
 /// Where the first name `.` or `..` of `path` is: the `/` before it, and its
 /// end.
@@ -19832,13 +19828,13 @@ fn first_dot(path: &[u8]) -> Option<(usize, usize)> {
 }
 /// The path `path`, one of the kernel's with no dots, goes on at once a magic
 /// link on its way leads out, and how much of that the link led to.
-fn past_magic_link(c: &Context<'_>, path: Vec<u8>) -> Result<Option<(Vec<u8>, usize)>, Errno> {
+fn past_magic_link(c: &Context<'_>, path: Vec<u8>) -> Result<Option<(Route, usize)>, Errno> {
     let through = through_links_of(c, Route::from_root(path))?;
     let landed = c.files.jumps.borrow_mut().pop();
     Ok(landed
         .filter(|(path, _)| through == *path)
         .and_then(|(_, at)| at)
-        .map(|at| (through.into_shown(), at)))
+        .map(|at| (through, at)))
 }
 /// Where `p` leads when a symbolic link on the way goes into `/dev` or
 /// `/proc` ([`into_generated`]), jumping through the links there

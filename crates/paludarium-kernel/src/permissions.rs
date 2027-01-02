@@ -685,14 +685,14 @@ pub(crate) trait Walked {
     /// mount that shows them, with `rest` after it, when a magic link there leads
     /// out of them: the path from there, and how much of it is what the link led
     /// to.
-    fn led(&self, at: &[u8], rest: &[u8]) -> Result<Option<(Vec<u8>, usize)>, Errno>;
+    fn led(&self, at: &Route, rest: &[u8]) -> Result<Option<(Route, usize)>, Errno>;
 }
 /// A walk with no call around it goes through no link of `/proc`.
 impl Walked for Files {
     fn files(&self) -> &Files {
         self
     }
-    fn led(&self, _: &[u8], _: &[u8]) -> Result<Option<(Vec<u8>, usize)>, Errno> {
+    fn led(&self, _: &Route, _: &[u8]) -> Result<Option<(Route, usize)>, Errno> {
         Ok(None)
     }
 }
@@ -700,7 +700,7 @@ impl Walked for crate::syscalls::Context<'_> {
     fn files(&self) -> &Files {
         self.files
     }
-    fn led(&self, at: &[u8], rest: &[u8]) -> Result<Option<(Vec<u8>, usize)>, Errno> {
+    fn led(&self, at: &Route, rest: &[u8]) -> Result<Option<(Route, usize)>, Errno> {
         crate::files::led_by_magic_links(self, at, rest)
     }
 }
@@ -774,7 +774,10 @@ pub(crate) fn walk_on(
     };
     let root = files.root_place();
     let mut place = start;
-    let led_to = |path: &[u8]| {
+    let led_to = |path: &Route| {
+        if path.keeps_start() {
+            return path.prefix(trimmed(path).len());
+        }
         let names = components(path);
         names
             .iter()
@@ -830,7 +833,7 @@ pub(crate) fn walk_on(
         // root added to `/dev`, and what is below it, is walked as on any
         // file system, from `/dev`'s own mode.
         if crate::files::generated(&here) && !walked_below_dev(&here, &part) {
-            let next = [trimmed(&here), &b"/"[..], &part].concat();
+            let next = here.join(&part);
             let Some((led, rest)) = out_of_generated(at, &next, &pending, slash, make && slash)?
             else {
                 return Ok(Found::default());
@@ -847,7 +850,7 @@ pub(crate) fn walk_on(
                 Ok(directory) => as_it_is(files, &here, directory),
                 Err(_) => {
                     // A directory of the kernel's that a mount shows elsewhere.
-                    let next = [trimmed(&here), &b"/"[..], &part].concat();
+                    let next = here.join(&part);
                     let Some((led, rest)) =
                         out_of_generated(at, &next, &pending, slash, make && slash)?
                     else {
@@ -1060,7 +1063,7 @@ fn made_by_the_kernel(file: &[u8], (directory, name): (&[u8], &[u8])) -> bool {
 }
 
 /// Where a walk goes on: the path that led there, and the names after it.
-type Ahead = (Vec<u8>, Vec<u8>);
+type Ahead = (Route, Vec<u8>);
 
 /// Where a walk that comes to `at`, in `/proc` or `/dev`, with the names
 /// `pending` after it (the next one last) and a `slash` at its end, goes on when
@@ -1070,7 +1073,7 @@ type Ahead = (Vec<u8>, Vec<u8>);
 /// the walk goes no further than the directory of that.
 fn out_of_generated(
     walked: &(impl Walked + ?Sized),
-    at: &[u8],
+    at: &Route,
     pending: &[Vec<u8>],
     slash: bool,
     tells: bool,
@@ -1088,13 +1091,13 @@ fn out_of_generated(
     if slash {
         rest.push(b'/');
     }
-    Ok(walked.led(at, &rest)?.map(|(mut path, led)| {
-        let mut rest = path.split_off(led);
+    Ok(walked.led(at, &rest)?.map(|(path, led)| {
+        let mut rest = path[led..].to_vec();
         if let Some(last) = told {
             rest.push(b'/');
             rest.extend_from_slice(last);
         }
-        (path, rest)
+        (path.prefix(led), rest)
     }))
 }
 

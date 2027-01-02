@@ -2480,13 +2480,15 @@ pub(crate) fn scatter_in_part(
     wrote
 }
 /// What a send of `len` bytes to `address` checks before the data is copied:
-/// a connected stream socket takes no address (EISCONN) and
-/// `unix_seqpacket_sendmsg` ignores it, while `unix_dgram_sendmsg` checks it
+/// a stream socket takes no address (EISCONN for a connected one, else
+/// EOPNOTSUPP) and `unix_seqpacket_sendmsg` ignores it, while `unix_dgram_sendmsg` checks it
 /// with `unix_validate_addr` (EINVAL) and then the size (EMSGSIZE). Returns
 /// whether the address is still to be looked up, after the copy.
 fn check_address(socket: &SocketPairEnd, address: &[u8], len: usize) -> Result<bool, Errno> {
     match socket.pair.kind {
-        SOCK_STREAM => Err(Errno(106)), // EISCONN
+        // EOPNOTSUPP, or EISCONN.
+        SOCK_STREAM if socket.unconnected.load(Ordering::SeqCst) => Err(Errno(95)),
+        SOCK_STREAM => Err(Errno(106)),
         SOCK_SEQPACKET => Ok(false),
         _ => {
             crate::unix::validate(address)?;
@@ -3427,6 +3429,27 @@ const SO_PROTOCOL: u32 = 38;
 const SO_DOMAIN: u32 = 39;
 const SO_PEEK_OFF: u32 = 42;
 const SO_BUSY_POLL: u32 = 46;
+const SO_BINDTODEVICE: u32 = 25;
+const SO_PEERNAME: u32 = 28;
+const SO_RXQ_OVFL: u32 = 40;
+const SO_SELECT_ERR_QUEUE: u32 = 45;
+const SO_MAX_PACING_RATE: u32 = 47;
+const SO_ATTACH_REUSEPORT_CBPF: u32 = 51;
+const SO_ATTACH_REUSEPORT_EBPF: u32 = 52;
+const SO_MEMINFO: u32 = 55;
+const SO_INCOMING_NAPI_ID: u32 = 56;
+const SO_PEERGROUPS: u32 = 59;
+const SO_ZEROCOPY: u32 = 60;
+const SO_TXTIME: u32 = 61;
+const SO_BINDTOIFINDEX: u32 = 62;
+const SO_DETACH_REUSEPORT_BPF: u32 = 68;
+const SO_BUF_LOCK: u32 = 72;
+const SO_RESERVE_MEM: u32 = 73;
+const SO_DEVMEM_DONTNEED: u32 = 80;
+/// `SOCK_SNDBUF_LOCK` and `SOCK_RCVBUF_LOCK`, which `SO_BUF_LOCK` shows: a
+/// size the caller set, which Linux does not tune.
+const SEND_BUFFER_SET: i32 = 1;
+const RECEIVE_BUFFER_SET: i32 = 2;
 /// `SO_RCVMARK` and `SO_RCVPRIORITY`, which give nothing of what an AF_UNIX
 /// socket receives.
 const SO_RCVMARK: u32 = 75;
@@ -3472,6 +3495,21 @@ struct Options {
     send_timeout: Timeout,
     /// `SO_RCVLOWAT`: how many bytes a blocking stream read waits for.
     receive_low_water: i32,
+    /// The options that an internet socket keeps too.
+    kept: crate::inet::kept::Kept,
+    /// `SO_RXQ_OVFL`, which makes no message of an AF_UNIX socket tell
+    /// anything more.
+    tell_drops: bool,
+    /// `SO_SELECT_ERR_QUEUE`: an error shows as `POLLPRI` too.
+    error_is_urgent: bool,
+    /// `SO_BUF_LOCK`.
+    buffer_lock: i32,
+    /// `SO_MAX_PACING_RATE`, all ones for none.
+    pacing_rate: u64,
+    /// `SO_TXTIME`: the clock and the flags.
+    transmit_time: (i32, u32),
+    /// The device it is bound to, 0 for none.
+    device: i32,
 }
 /// `SO_RCVTIMEO` or `SO_SNDTIMEO`, in ticks of [`HZ`], as Linux's
 /// `sk_rcvtimeo` keeps it: a zero `timeval` waits for ever, and a negative
@@ -3601,6 +3639,13 @@ impl Default for Options {
             receive_timeout: Timeout::Forever,
             send_timeout: Timeout::Forever,
             receive_low_water: 1,
+            kept: crate::inet::kept::Kept::default(),
+            tell_drops: false,
+            error_is_urgent: false,
+            buffer_lock: 0,
+            pacing_rate: u64::MAX,
+            transmit_time: (0, 0),
+            device: 0,
         }
     }
 }
@@ -3643,6 +3688,10 @@ fn set_option_on(
     }
     let name = a[2] as u32;
     let len = a[4] as u32 as i32;
+    if name == SO_BINDTODEVICE {
+        let index = named_device(c, socket, a[3], len)?;
+        return bind_to_device(c, socket, index).map(|()| 0);
+    }
     if len < 4 || matches!(name, SO_INQ | SO_RIGHTS_NOTRUNC) && len != 4 {
         return Err(Errno::EINVAL);
     }
@@ -3673,6 +3722,12 @@ fn set_option_on(
         return result;
     }
     may_set(c, socket, name, value)?;
+    if let Some(result) = refused_option(c, socket, name, (a[3], len), value) {
+        return result.map(|()| 0);
+    }
+    if name == SO_BINDTOIFINDEX {
+        return bind_to_device(c, socket, value).map(|()| 0);
+    }
     if name == SO_PASSCRED {
         socket.lock_sides()[socket.side].pass_credentials = on;
         return Ok(0);
@@ -3715,6 +3770,12 @@ fn set_option_on(
             return Err(Errno::EINVAL);
         }
         SO_RCVTIMEO | SO_SNDTIMEO | SO_RCVTIMEO_NEW | SO_SNDTIMEO_NEW => read_words(c, a[3], 16)?,
+        // `struct sock_txtime`, exactly.
+        SO_TXTIME if len != 8 => return Err(Errno::EINVAL),
+        SO_TXTIME => read_words(c, a[3], 8)?,
+        // An `unsigned long` if there is room for one, as `sk_setsockopt`
+        // takes it, else an `unsigned int`, whose largest is no limit.
+        SO_MAX_PACING_RATE if len >= 8 => read_words(c, a[3], 8)?,
         _ => Vec::new(),
     };
     let limits = &c.files.readiness.buffers;
@@ -3738,7 +3799,25 @@ fn set_option_on(
         SO_INCOMING_CPU => options.incoming_cpu = value,
         SO_RCVLOWAT => options.receive_low_water = if value < 0 { i32::MAX } else { value.max(1) },
         SO_BSDCOMPAT => {}
+        SO_RXQ_OVFL => options.tell_drops = on,
+        SO_SELECT_ERR_QUEUE => options.error_is_urgent = on,
+        SO_BUF_LOCK if value & !(SEND_BUFFER_SET | RECEIVE_BUFFER_SET) != 0 => {
+            return Err(Errno::EINVAL);
+        }
+        SO_BUF_LOCK => options.buffer_lock = value,
+        SO_MAX_PACING_RATE => {
+            options.pacing_rate = match raw.as_slice().try_into() {
+                Ok(rate) => u64::from_le_bytes(rate),
+                Err(_) if value == -1 => u64::MAX,
+                Err(_) => value.cast_unsigned().into(),
+            };
+        }
+        SO_TXTIME => {
+            let flags = u32::from_le_bytes(raw[4..8].try_into().map_err(|_| Errno::EFAULT)?);
+            options.transmit_time = transmit_time(c, socket, value, flags)?;
+        }
         SO_SNDBUF | SO_SNDBUFFORCE => {
+            options.buffer_lock |= SEND_BUFFER_SET;
             options.send_buffer = limits.send(value, name == SO_SNDBUFFORCE);
             socket.pair.send_buffers[socket.side].store(
                 usize::try_from(options.send_buffer).unwrap_or(0),
@@ -3749,6 +3828,7 @@ fn set_option_on(
             socket.pair.hub.changed();
         }
         SO_RCVBUF | SO_RCVBUFFORCE => {
+            options.buffer_lock |= RECEIVE_BUFFER_SET;
             options.receive_buffer = limits.receive(value, name == SO_RCVBUFFORCE);
         }
         SO_LINGER => {
@@ -3771,10 +3851,146 @@ fn set_option_on(
         }
         // AF_UNIX takes no SO_REUSEPORT.
         SO_REUSEPORT => return Err(Errno(95)),
+        _ if crate::inet::kept::is_kept(1, name.into(), false) => {
+            let admin = c.process.credentials.capable(CAP_NET_ADMIN);
+            options.kept.set((1, name.into()), value, false, admin)?;
+        }
         _ => return Err(Errno(92)),
     }
     Ok(0)
 }
+/// `SO_TXTIME`'s clock and flags, as `sk_setsockopt` takes them: the two
+/// flags there are (`EINVAL`), a clock but the monotonic one only with
+/// `CAP_NET_ADMIN` over the socket's network (`EPERM`), and no clock but
+/// the realtime, monotonic and TAI ones (`EINVAL`).
+fn transmit_time(
+    c: &Context<'_>,
+    socket: &SocketPairEnd,
+    clock: i32,
+    flags: u32,
+) -> Result<(i32, u32), Errno> {
+    if flags & !3 != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if clock != 1 && !capable_over(c, socket, CAP_NET_ADMIN) {
+        return Err(Errno::EPERM);
+    }
+    match clock {
+        0 | 1 | 11 => Ok((clock, flags)),
+        _ => Err(Errno::EINVAL),
+    }
+}
+/// The options that an AF_UNIX socket refuses for what it is, of a value of
+/// `len` bytes at `at` whose first `int` is `value`, `None` for another:
+/// `SO_ZEROCOPY`, and `SO_RESERVE_MEM` of a size there can be, are
+/// `EOPNOTSUPP`; a `SO_REUSEPORT` group's program is checked, and is
+/// `EINVAL`, as the socket is in no group; and `SO_DEVMEM_DONTNEED` is
+/// `EBADF`.
+fn refused_option(
+    c: &mut Context<'_>,
+    socket: &SocketPairEnd,
+    name: u32,
+    (at, len): (u64, i32),
+    value: i32,
+) -> Option<Result<(), Errno>> {
+    let locked = || {
+        if socket.with_filter(|slot| slot.locked) {
+            Err(Errno::EPERM)
+        } else {
+            Ok(())
+        }
+    };
+    Some(match name {
+        SO_ZEROCOPY => Err(Errno(95)),
+        SO_RESERVE_MEM if !(0..=1 << 30).contains(&value) => Err(Errno::EINVAL),
+        SO_RESERVE_MEM => Err(Errno(95)),
+        SO_DEVMEM_DONTNEED => Err(Errno(9)),
+        SO_ATTACH_REUSEPORT_CBPF => classic_program(c, at, len, locked).and(Err(Errno::EINVAL)),
+        SO_ATTACH_REUSEPORT_EBPF if len != 4 => Err(Errno::EINVAL),
+        SO_ATTACH_REUSEPORT_EBPF => locked()
+            .and_then(|()| crate::bpf_prog::socket_filter(c, value.cast_unsigned()))
+            .and(Err(Errno::EINVAL)),
+        SO_DETACH_REUSEPORT_BPF => locked().and(Err(Errno::EINVAL)),
+        _ => return None,
+    })
+}
+/// Runs `f` on `socket`'s network namespace, `None` for the first one.
+fn with_network<R>(
+    socket: &SocketPairEnd,
+    f: impl FnOnce(Option<&crate::inet::Network>) -> R,
+) -> R {
+    let unix = socket.unix();
+    f(unix
+        .as_ref()
+        .and_then(|unix| unix.network())
+        .map(AsRef::as_ref))
+}
+/// Whether the caller has `capability` in the user namespace that owns
+/// `socket`'s network namespace.
+fn capable_over(c: &Context<'_>, socket: &SocketPairEnd, capability: u64) -> bool {
+    with_network(socket, |network| {
+        let owner = network.map_or(crate::users::first().as_ref(), crate::inet::Network::owner);
+        c.process.credentials.capable_in(capability, owner)
+    })
+}
+/// The index of the device that `SO_BINDTODEVICE`'s `len` bytes at `at`
+/// name, as `sock_setbindtodevice` reads them: at most 15, none or an empty
+/// name for no device (0), and `ENODEV` for a name the socket's network has
+/// no device of. The first one's devices are the host's, of which only the
+/// loopback is known here.
+fn named_device(c: &Context<'_>, socket: &SocketPairEnd, at: u64, len: i32) -> Result<i32, Errno> {
+    let len = usize::try_from(len).map_err(|_| Errno::EINVAL)?;
+    let name = read_words(c, at, len.min(15))?;
+    let name = name.split(|&b| b == 0).next().unwrap_or_default();
+    if name.is_empty() {
+        return Ok(0);
+    }
+    with_network(socket, |network| match network {
+        Some(network) => network.devices().by_name(name).map(|d| d.index),
+        None => (name == b"lo").then_some(1),
+    })
+    .ok_or(Errno::ENODEV)
+}
+/// Binds `socket` to the device of `index`, 0 for none, which changes
+/// nothing for an AF_UNIX one, as `sock_bindtoindex_locked`: `EPERM` for one
+/// bound to a device already, without `CAP_NET_RAW` in the user namespace
+/// that owns its network namespace, and `EINVAL` for a negative index.
+fn bind_to_device(c: &Context<'_>, socket: &SocketPairEnd, index: i32) -> Result<(), Errno> {
+    let may_rebind = capable_over(c, socket, CAP_NET_RAW);
+    let mut options = socket
+        .options
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if options.device != 0 && !may_rebind {
+        return Err(Errno::EPERM);
+    }
+    if index < 0 {
+        return Err(Errno::EINVAL);
+    }
+    options.device = index;
+    Ok(())
+}
+/// What `SO_BINDTODEVICE` gives in `len` bytes for a socket bound to the
+/// device of `index` (`sock_getbindtodevice`): nothing for none, else its
+/// name and NUL, in room for a whole name (`EINVAL` for less), and `ENODEV`
+/// for an index the socket's network has no device of.
+fn device_name(socket: &SocketPairEnd, index: i32, len: i32) -> Result<Vec<u8>, Errno> {
+    if index == 0 {
+        return Ok(Vec::new());
+    }
+    if len < 16 {
+        return Err(Errno::EINVAL);
+    }
+    let mut name = with_network(socket, |network| match network {
+        Some(network) => network.devices().by_index(index).map(|d| d.name.clone()),
+        None => (index == 1).then(|| b"lo".to_vec()),
+    })
+    .ok_or(Errno::ENODEV)?;
+    name.push(0);
+    Ok(name)
+}
+const CAP_NET_ADMIN: u64 = 1 << 12;
+const CAP_NET_RAW: u64 = 1 << 13;
 /// Whether the caller has the capability that setting the option `name` of
 /// `socket` to `value` needs, in the user namespace that owns its network
 /// namespace: `CAP_NET_ADMIN` or `CAP_NET_RAW` for a mark or a priority
@@ -3783,23 +3999,13 @@ fn set_option_on(
 /// on (`EACCES`) need `CAP_NET_ADMIN` in the first user namespace.
 /// `SO_BUSY_POLL` needs none, but a negative one is `EINVAL`.
 fn may_set(c: &Context<'_>, socket: &SocketPairEnd, name: u32, value: i32) -> Result<(), Errno> {
-    const CAP_NET_ADMIN: u64 = 1 << 12;
-    const CAP_NET_RAW: u64 = 1 << 13;
-    let unix = socket.unix();
-    let network = unix.as_ref().and_then(|unix| unix.network());
-    let owner = match network {
-        Some(network) => network.owner(),
-        None => crate::users::first(),
-    };
     let credentials = &c.process.credentials;
-    let admin = || credentials.capable_in(CAP_NET_ADMIN, owner);
+    let admin = || capable_over(c, socket, CAP_NET_ADMIN);
     match name {
         SO_SNDBUFFORCE | SO_RCVBUFFORCE => crate::net_core::may_force(credentials),
-        SO_MARK if !admin() && !credentials.capable_in(CAP_NET_RAW, owner) => Err(Errno::EPERM),
+        SO_MARK if !admin() && !capable_over(c, socket, CAP_NET_RAW) => Err(Errno::EPERM),
         SO_PRIORITY
-            if !(0..=6).contains(&value)
-                && !admin()
-                && !credentials.capable_in(CAP_NET_RAW, owner) =>
+            if !(0..=6).contains(&value) && !admin() && !capable_over(c, socket, CAP_NET_RAW) =>
         {
             Err(Errno::EPERM)
         }
@@ -3856,25 +4062,15 @@ pub(crate) fn set_filter(
         // SO_ATTACH_FILTER: copy_bpf_fprog_from_user takes a struct
         // sock_fprog, a length and the instructions' address, and
         // __get_filter copies them and converts them.
-        SO_ATTACH_FILTER => (|| {
-            if len != 16 {
-                return Err(Errno::EINVAL);
-            }
-            let fprog = read_words(c, at, 16)?;
-            if locked() {
-                return Err(Errno::EPERM);
-            }
-            let count = usize::from(u16::from_le_bytes([fprog[0], fprog[1]]));
-            let at = u64::from_le_bytes(fprog[8..16].try_into().map_err(|_| Errno::EFAULT)?);
-            if at == 0 || count == 0 || count > crate::bpf_classic::MAX_INSNS {
-                return Err(Errno::EINVAL);
-            }
-            let classic = crate::bpf_classic::prepare(read_words(c, at, count * 8)?)?;
-            attach(
-                socket,
-                crate::bpf_prog::Attached::Classic(Arc::new(classic)),
-            )
-        })(),
+        SO_ATTACH_FILTER => {
+            let unlocked = || if locked() { Err(Errno::EPERM) } else { Ok(()) };
+            classic_program(c, at, len, unlocked).and_then(|classic| {
+                attach(
+                    socket,
+                    crate::bpf_prog::Attached::Classic(Arc::new(classic)),
+                )
+            })
+        }
         SO_DETACH_FILTER => socket.with_filter(|slot| {
             if slot.locked {
                 return Err(Errno::EPERM);
@@ -3890,6 +4086,27 @@ pub(crate) fn set_filter(
         }),
         _ => return None,
     })
+}
+/// The classic program that a `struct sock_fprog` of `len` bytes at `at`
+/// names (`copy_bpf_fprog_from_user` and `__get_filter`), for a socket whose
+/// filter is not locked, as `unlocked` tells once the struct is read.
+fn classic_program(
+    c: &Context<'_>,
+    at: u64,
+    len: i32,
+    unlocked: impl Fn() -> Result<(), Errno>,
+) -> Result<crate::bpf_classic::Classic, Errno> {
+    if len != 16 {
+        return Err(Errno::EINVAL);
+    }
+    let fprog = read_words(c, at, 16)?;
+    unlocked()?;
+    let count = usize::from(u16::from_le_bytes([fprog[0], fprog[1]]));
+    let at = u64::from_le_bytes(fprog[8..16].try_into().map_err(|_| Errno::EFAULT)?);
+    if at == 0 || count == 0 || count > crate::bpf_classic::MAX_INSNS {
+        return Err(Errno::EINVAL);
+    }
+    crate::bpf_classic::prepare(read_words(c, at, count * 8)?)
 }
 /// `__sk_attach_prog`: `program` becomes the socket's filter, unless the
 /// filter is locked (`EPERM`) or the socket has no room for it (`ENOMEM`):
@@ -4048,6 +4265,52 @@ fn get_option_on(
         SO_RCVPRIORITY => int(options.receive_priority.into()),
         SO_PEEK_OFF => int(socket.lock_sides()[socket.side].peek_offset),
         SO_BUSY_POLL => int(options.busy_poll),
+        SO_RXQ_OVFL => int(options.tell_drops.into()),
+        SO_SELECT_ERR_QUEUE => int(options.error_is_urgent.into()),
+        SO_ZEROCOPY | SO_RESERVE_MEM | SO_INCOMING_NAPI_ID => int(0),
+        SO_MEMINFO => socket
+            .memory()
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect(),
+        SO_BUF_LOCK => int(options.buffer_lock),
+        SO_BINDTOIFINDEX => int(options.device),
+        SO_BINDTODEVICE => device_name(socket, options.device, len)?,
+        // As much as there is room for, all ones of either size for none.
+        SO_MAX_PACING_RATE if len >= 8 => options.pacing_rate.to_le_bytes().to_vec(),
+        SO_MAX_PACING_RATE => u32::try_from(options.pacing_rate)
+            .unwrap_or(u32::MAX)
+            .to_le_bytes()
+            .to_vec(),
+        SO_TXTIME => {
+            let (clock, flags) = options.transmit_time;
+            [clock.to_le_bytes(), flags.to_le_bytes()].concat()
+        }
+        // The peer's address as `getpeername` gives it, in no more room
+        // than it takes (`EINVAL`).
+        SO_PEERNAME => {
+            let name = socket.unix().ok_or(Errno(107))?.peer_name()?;
+            if name.len() < len.cast_unsigned() as usize {
+                return Err(Errno::EINVAL);
+            }
+            name
+        }
+        // The peer's supplementary groups when it was recorded; `ENODATA`
+        // for no peer, and for too little room `ERANGE`, and the length
+        // they take.
+        SO_PEERGROUPS => {
+            let peer = socket.peer().ok_or(ENODATA)?;
+            let groups: Vec<u8> = peer
+                .groups
+                .iter()
+                .flat_map(|&group| c.shown_gid(group).to_le_bytes())
+                .collect();
+            if (len.cast_unsigned() as usize) < groups.len() {
+                put_length(c, a[4], groups.len() as u32)?;
+                return Err(Errno(34)); // ERANGE
+            }
+            groups
+        }
         SO_INCOMING_CPU => int(options.incoming_cpu),
         SO_GET_FILTER => return get_filter(c, socket, a[3], a[4], len),
         SO_LOCK_FILTER => int(socket.with_filter(|slot| slot.locked).into()),
@@ -4063,6 +4326,9 @@ fn get_option_on(
                 .network()
                 .map_or(crate::namespaces::NET_NS_INIT_ID, |n| n.cookie());
             cookie_option(name, len.cast_unsigned() as usize, || unix.cookie(), net)?
+        }
+        name if crate::inet::kept::is_kept(1, name.into(), false) => {
+            int(options.kept.get((1, name.into()), false)?)
         }
         _ => return Err(Errno(92)),
     };
@@ -4333,6 +4599,8 @@ impl Ucred {
 /// socket goes. The sockets that record the same share it.
 pub(crate) struct PeerRecord {
     ids: Ucred,
+    /// Its supplementary groups, as the system numbers them.
+    groups: Vec<u32>,
     _keyrings: crate::keys::Keyrings,
 }
 impl PeerRecord {
@@ -4340,6 +4608,7 @@ impl PeerRecord {
     pub(crate) fn of(c: &Context<'_>) -> Arc<Self> {
         Arc::new(Self {
             ids: Ucred::of_peer(c),
+            groups: c.process.credentials.groups.clone(),
             _keyrings: c.files.opener.keyrings(),
         })
     }
@@ -5341,6 +5610,24 @@ impl SocketPairEnd {
         let options = self.options.lock().unwrap_or_else(PoisonError::into_inner);
         (options.receive_buffer, options.send_buffer)
     }
+    /// `sk_get_meminfo`: what it receives is charged to the sender, so its
+    /// receive memory is 0, as are its forward allocation, queued writes,
+    /// option memory, backlog and drops.
+    pub(crate) fn memory(&self) -> [u32; 9] {
+        let (receive, send) = self.buffers();
+        let sent = u32::try_from(self.queue_lengths().1).unwrap_or(u32::MAX);
+        [
+            0,
+            receive.cast_unsigned(),
+            sent,
+            send.cast_unsigned(),
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+    }
     /// Only a SOCK_STREAM socket raises SIGPIPE with EPIPE, as on Linux.
     pub(crate) fn raises_sigpipe(&self) -> bool {
         self.pair.kind == SOCK_STREAM
@@ -5569,7 +5856,9 @@ impl SocketPairEnd {
     /// data (EOPNOTSUPP on the other kinds).
     fn check_out_of_band(&self, flags: u64) -> Result<(), Errno> {
         if flags & MSG_OOB != 0 && self.pair.messages() {
-            return Err(Errno(95));
+            // `unix_seqpacket_recvmsg` looks for a connection first.
+            let unconnected = self.unconnected.load(Ordering::SeqCst);
+            return Err(Errno(if unconnected { 107 } else { 95 }));
         }
         Ok(())
     }
@@ -6528,15 +6817,20 @@ impl FileHandle for SocketPairEnd {
             .writes
             .iter()
             .any(|write| write.piece == Piece::OutOfBand);
+        // An error of a datagram or packet socket is urgent too with
+        // `SO_SELECT_ERR_QUEUE` (`unix_dgram_poll`).
+        let error = match own.error {
+            Some(_) if self.pair.messages() && self.error_is_urgent() => 0x8 | PRI,
+            Some(_) => 0x8,
+            None => 0,
+        };
         if self.pair.kind == SOCK_DGRAM {
             // Only this side's own shutdowns show; a closed peer does not.
             let shut = (u32::from(own.read_shutdown) * (INPUT | 0x2000))
                 | (u32::from(own.read_shutdown && own.write_shutdown) * 0x10);
             let writable = self.writable();
-            let mask = (u32::from(writable) * ROOM_BAND)
-                | (u32::from(readable) * INPUT)
-                | (u32::from(own.error.is_some()) * 0x8)
-                | shut;
+            let mask =
+                (u32::from(writable) * ROOM_BAND) | (u32::from(readable) * INPUT) | error | shut;
             return Ok((mask, own.input_epoch, own.output_epoch));
         }
         let eof = own.read_shutdown || peer.closed || peer.write_shutdown;
@@ -6555,7 +6849,8 @@ impl FileHandle for SocketPairEnd {
         let hung_up = !self.is_pipe()
             && (own.read_shutdown || peer.write_shutdown)
             && (own.write_shutdown || peer.read_shutdown);
-        let mask = (u32::from(own.error.is_some() || unread) * 0x8)
+        let mask = error
+            | (u32::from(unread) * 0x8)
             | (u32::from(writable) * if self.is_pipe() { ROOM } else { ROOM_BAND })
             | (u32::from(readable || eof) * INPUT)
             | (u32::from(urgent) * PRI)
@@ -6801,6 +7096,13 @@ impl SocketPairEnd {
         let own = &mut sides[self.side];
         own.no_space |= own.registration.is_some();
         Err(Errno::EAGAIN)
+    }
+    /// `SO_SELECT_ERR_QUEUE`.
+    fn error_is_urgent(&self) -> bool {
+        self.options
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .error_is_urgent
     }
     /// The pending error, which goes with this (`sock_error`).
     pub(crate) fn take_error(&self) -> Option<Errno> {

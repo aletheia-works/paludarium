@@ -390,6 +390,9 @@ pub enum StdinState {
     Waiting,
     /// Bytes wait to be read.
     Readable,
+    /// Bytes wait to be read, or the input's end, and the other side is
+    /// gone.
+    Last,
     /// The input has ended: a read returns 0.
     Ended,
 }
@@ -956,7 +959,9 @@ impl Host for NativeHost {
             };
             rustix::event::poll(&mut fds, Some(&now)).ok()?;
             let revents = fds[0].revents();
-            Some(if revents.contains(PollFlags::IN) {
+            Some(if revents.contains(PollFlags::IN | PollFlags::HUP) {
+                StdinState::Last
+            } else if revents.contains(PollFlags::IN) {
                 StdinState::Readable
             } else if revents.is_empty() {
                 StdinState::Waiting

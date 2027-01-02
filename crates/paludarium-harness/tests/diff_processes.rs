@@ -597,6 +597,10 @@ mod linux {
             ) {
                 host.measure_cpu_time();
             }
+            // It looks at the standard input that the native run has.
+            if mode == "poll-standard-streams" {
+                host.make_null(paludarium_host::StreamId::Stdin);
+            }
             // Their IPv6 connections take a path by a random hash each.
             if matches!(mode, "veth-answers" | "veth-ipv6-source") {
                 host.vary_random();
@@ -1496,6 +1500,7 @@ mod linux {
         // Makes a network namespace with its loopback up (CAP_SYS_ADMIN,
         // CAP_NET_ADMIN).
         poll_normal_bits => ("poll-normal-bits", "poll-normal-bits", root),
+        poll_standard_streams => ("poll-standard-streams", "poll-standard-streams"),
         // Asks as other users and mounts file systems.
         proc_access => ("proc-access", "proc-access", root),
         // An ended task's directories are root's.
@@ -2251,6 +2256,8 @@ mod linux {
         // Linux master takes SO_RIGHTS_NOTRUNC, which 7.0 refuses
         // (ENOPROTOOPT).
         processes_unix_rights_notrunc => ("unix-rights-notrunc", "process", latest),
+        // Makes network namespaces, and becomes another user.
+        processes_unix_socket_options => ("unix-socket-options", "unix-socket-options", root),
         processes_unix_socketpair => ("unix-socketpair", "process"),
         // Linux master keeps the thread that wrote or made a pair: 7.0 has no
         // SO_PASSPIDFD_THREAD, SCM_PIDFD_THREAD or SO_PEERPIDFD_THREAD.
@@ -2384,6 +2391,8 @@ mod linux {
         removed_working_directory => ("removed-working-directory", "removed-working-directory", root),
         // Mounts, and becomes another user.
         rename_dots => ("rename-dots", "rename-dots", root),
+        // Its root in a directory that is renamed is made by chroot.
+        rename_spelled => ("rename-spelled", "rename-spelled", root),
         // Linux master keeps to the hop found through the device named (d25e7e9d8a6c);
         // makes a network namespace with a veth pair (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         route6_named_device => ("route6-named-device", "route6-named-device", root, latest),

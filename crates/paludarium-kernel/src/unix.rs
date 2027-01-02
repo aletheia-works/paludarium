@@ -229,10 +229,8 @@ pub(crate) struct Diag {
     /// What waits to be read and what it sent that waits, or a listener's
     /// connections that wait and its backlog.
     pub(crate) queues: (usize, usize),
-    /// `SO_RCVBUF` and `SO_SNDBUF`, doubled.
-    pub(crate) buffers: (i32, i32),
-    /// What it sent that waits takes of its send buffer.
-    pub(crate) sent: usize,
+    /// `SO_MEMINFO`.
+    pub(crate) memory: [u32; 9],
     pub(crate) shutdown: u8,
     /// Its owner, as the kernel has it.
     pub(crate) uid: u32,
@@ -365,15 +363,7 @@ pub(crate) fn dispatch(
             write_address(c, name.as_deref(), a[1], a[2]).map(|()| 0)
         }
         52 => {
-            let peer = {
-                let s = socket.lock();
-                if socket.datagram() {
-                    let (_, name) = s.to.as_ref().ok_or(ENOTCONN)?;
-                    name.get().cloned()
-                } else {
-                    s.peer.as_ref().ok_or(ENOTCONN)?.get().cloned()
-                }
-            };
+            let peer = socket.peer_address()?;
             write_address(c, peer.as_deref(), a[1], a[2]).map(|()| 0)
         }
         _ => Err(Errno::ENOSYS),
@@ -419,6 +409,12 @@ pub(crate) fn accept_file(
     }
     Ok(child)
 }
+/// The `sockaddr_un` of `name`, `None` for an unnamed socket's.
+fn sockaddr(name: Option<&[u8]>) -> Vec<u8> {
+    let mut address = 1u16.to_le_bytes().to_vec();
+    address.extend_from_slice(name.unwrap_or_default());
+    address
+}
 /// An AF_UNIX address, as `unix_getname` gives it: the family, then the
 /// name, none for an unnamed socket; cut to the room `len` holds, which
 /// then gets the whole length.
@@ -428,8 +424,7 @@ fn write_address(c: &Context<'_>, name: Option<&[u8]>, at: u64, len: u64) -> Res
         .read(GuestAddr(len), &mut raw)
         .map_err(|_| Errno::EFAULT)?;
     let room = usize::try_from(i32::from_le_bytes(raw)).map_err(|_| Errno::EINVAL)?;
-    let mut address = 1u16.to_le_bytes().to_vec();
-    address.extend_from_slice(name.unwrap_or_default());
+    let address = sockaddr(name);
     c.mem
         .write(GuestAddr(at), &address[..room.min(address.len())])
         .map_err(|_| Errno::EFAULT)?;
@@ -552,6 +547,21 @@ impl UnixSocket {
     /// The network it was made in, if its namespace has one.
     pub(crate) fn network(&self) -> Option<&Arc<crate::inet::Network>> {
         self.network.as_ref()
+    }
+    /// The address of the socket it is connected to, or sends to (`None`
+    /// for an unnamed one), `ENOTCONN` for none.
+    fn peer_address(&self) -> Result<Option<Vec<u8>>, Errno> {
+        let s = self.lock();
+        Ok(if self.datagram() {
+            let (_, name) = s.to.as_ref().ok_or(ENOTCONN)?;
+            name.get().cloned()
+        } else {
+            s.peer.as_ref().ok_or(ENOTCONN)?.get().cloned()
+        })
+    }
+    /// `SO_PEERNAME`: that address as a `sockaddr_un`.
+    pub(crate) fn peer_name(&self) -> Result<Vec<u8>, Errno> {
+        Ok(sockaddr(self.peer_address()?.as_deref()))
     }
     pub(crate) fn listening(&self) -> bool {
         self.lock().listen.is_some()
@@ -1049,8 +1059,7 @@ impl UnixSocket {
             waiting: waiting
                 .map(|waiting| waiting.iter().map(|child| child.end.peer_inode()).collect()),
             queues,
-            buffers: self.end.buffers(),
-            sent: self.end.queue_lengths().1,
+            memory: self.end.memory(),
             shutdown: self.end.shutdown_mask(connected),
             uid: self.end.owner(),
         })

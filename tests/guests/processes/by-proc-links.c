@@ -81,25 +81,20 @@ static const char *const calls[] = {
 };
 /* The ways of `others` to the directory T, named B in its own, open as N, of
    process P; `!` has T for the root. T/proc is /proc at another place. By some
-   of them paludarium does not find each name yet (ENOENT,
-   docs/guide/limitations.md), which are left out: the calls in `without`, and,
-   `unwritten`, any by the path written out, or, `unlinked`, from a link. */
+   of them, `unlinked`, paludarium does not find a name from a link yet (ENOENT,
+   docs/guide/limitations.md), which is left out. */
 struct way {
-    const char *to, *without;
-    int unwritten, unlinked;
+    const char *to;
+    int unlinked;
 };
-static const char elsewhere[] = ",chdir,rename,rename to,open tree,O_CREAT,O_EXCL,read,";
-static const char below_root[] =
-    ",chdir,unlink,rmdir,mkdir,mknod,symlink,link to,rename,rename to,open tree,bind,"
-    "O_CREAT,O_EXCL,read,";
 static const struct way plain[] = {
     {.to = "T"},
     {.to = "/proc/self/fd/N"},
     {.to = "/proc/P/fd/N"},
     {.to = "/proc/self/cwd"},
     {.to = "/proc/self/rootT"},
-    {.to = "T/proc/self/fd/N", .without = elsewhere},
-    {.to = "!/proc/self/fd/N", .without = below_root, .unwritten = 1},
+    {.to = "T/proc/self/fd/N"},
+    {.to = "!/proc/self/fd/N"},
 };
 /* With dots in the directories that the kernel makes. */
 static const struct way dotted[] = {
@@ -116,12 +111,12 @@ static const struct way dotted[] = {
     {.to = "/dev/shm/../..T"},
     {.to = "/dev/fd/../../../..T"},
     {.to = "/sys/..T"},
-    {.to = "/proc/./self/fd/N", .unwritten = 1},
+    {.to = "/proc/./self/fd/N"},
     {.to = "/proc/self/./fd/N/."},
-    {.to = "/proc/self/fd/../fd/N", .unwritten = 1},
-    {.to = "/proc/../proc/self/fd/N", .unwritten = 1},
-    {.to = "/dev/./fd/N", .unwritten = 1},
-    {.to = "T/proc/self/../self/fd/N", .without = elsewhere},
+    {.to = "/proc/self/fd/../fd/N"},
+    {.to = "/proc/../proc/self/fd/N"},
+    {.to = "/dev/./fd/N"},
+    {.to = "T/proc/self/../self/fd/N"},
     {.to = "/proc/self/fd/N/../B"},
     {.to = "/proc/self/cwd/../B"},
     {.to = "/proc/self/root/..T"},
@@ -243,15 +238,11 @@ static void others(const char *top, int at, const struct way *ways, size_t count
         for (size_t shape = 0; shape < COUNT(shapes); shape++) {
             const char *by_way = ways[way].to, *starts = strchr(by_way, ':');
             if (starts && shape) break;
-            if (ways[way].unwritten && !shape) continue;
             if (ways[way].unlinked && shape == 1) continue;
             printf("calls by %s%s\n", by_way, shapes[shape]);
             for (size_t which = 0; which < COUNT(calls); which++) {
                 /* stat, access, chmod, chdir, unlink, mkdir, link of, rename, O_CREAT, read */
                 if (!all && !(0x2862c0d >> which & 1)) continue;
-                char named[16];
-                sprintf(named, ",%s,", calls[which]);
-                if (ways[way].without && strstr(ways[way].without, named)) continue;
                 printf("  %s:", calls[which]);
                 for (size_t m = 0; m < COUNT(modes); m++) {
                     int status, made;
@@ -372,20 +363,17 @@ static void named(const char *top) {
 }
 
 /* The error of making `path` a directory, of moving it to `to` and of
-   removing it there, and of a file made at `path`, if that is to be `opened`
-   (the emulator does not make one past a link of the mounted /proc). */
-static void made(const char *path, const char *to, int opened) {
+   removing it there, and of a file made at `path`. */
+static void made(const char *path, const char *to) {
     struct stat st;
     printf(" %d", error(stat(path, &st)));
     printf(" %d", error(mkdir(path, 0755)));
     printf(" %d", error(stat(path, &st)));
     printf(" %d", error(rename(path, to)));
     printf(" %d", error(rmdir(to)));
-    if (opened) {
-        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
-        printf(" %d", error(fd));
-        if (fd >= 0) close(fd);
-    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    printf(" %d", error(fd));
+    if (fd >= 0) close(fd);
     printf(" %d", error(symlink("x", to)));
     printf(" %d", error(unlink(to)));
     printf(" %d,", error(unlink(path)));
@@ -406,7 +394,7 @@ static void second(const char *top, int at) {
                     sprintf(path, "%s%sproc/self/cwd%s%s%s/self/%s/%s", relative ? "" : top, relative ? "" : "/",
                             up == 1 ? "/deep/.." : "/deep/../deep/..", own ? "/../.." : "", "/proc", links[i], "new");
                     sprintf(to, "%s-moved", path);
-                    made(path, to, own);
+                    made(path, to);
                 }
                 printf("\n");
             }

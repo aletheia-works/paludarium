@@ -872,7 +872,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （`F_OFD_SETLK`、`F_OFD_SETLKW`、`F_OFD_GETLK`）で、互いにぶつかります。ある範囲のロックは、
   `posix_lock_inode` と同じく、そこにある持ち主自身のロックを置き換え、分け、まとめます。
   `F_GETLK` は、最初にぶつかるロックを掛けたプロセスの PID（記述のロックは -1）とともに返し、なければ
-  `F_UNLCK` を返します。引数は `fcntl_getlk` と `fcntl_setlk` の順に確かめます（whence、
+  `F_UNLCK` を返します。`F_OFD_GETLK` に `F_UNLCK` を渡すと、代わりに、そこにある記述自身の最初のロックを
+  返します（`posix_test_locks_conflict`）。引数は `fcntl_getlk` と `fcntl_setlk` の順に確かめます（whence、
   `EINVAL` か `EOVERFLOW` になる範囲、種類、記述子のアクセスで許されない種類の `EBADF`、
   OFD ロックの `l_pid`）。表のレコードロックは、その表を使うタスクがそのファイルの記述子を
   どれか閉じるか、表を使う最後のタスクが終わると外れ、`fork` や `execve` では外れません。

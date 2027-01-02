@@ -3443,11 +3443,19 @@ fn name_path(c: &Context<'_>, addr: u64) -> Result<Vec<u8>, Errno> {
 fn through_to_name(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
     let p = single_slashes(p);
     no_generated_link_followed(c, AT_FDCWD, &p, false)?;
+    through_to_name_by(c, p, through_magic_links)
+}
+/// `p` with the links before its last name followed as `follow` follows them.
+fn through_to_name_by(
+    c: &Context<'_>,
+    p: Vec<u8>,
+    follow: fn(&Context<'_>, Route) -> Result<Route, Errno>,
+) -> Result<Vec<u8>, Errno> {
     let end = p
         .iter()
         .rposition(|&b| b != b'/')
         .map_or(p.len(), |at| at + 1);
-    let through = through_magic_links(c, Route::from_root(&p[..end]))?.into_shown();
+    let through = follow(c, Route::from_root(&p[..end]))?.into_shown();
     let landed = c.files.jumped(&through);
     // A link of `/dev` on the way (`/dev/fd/3`) is followed too, so the
     // name is one of the directory it leads to (`/proc/self/fd`); under a
@@ -3950,8 +3958,9 @@ fn relative_through_magic_links(c: &Context<'_>, raw: &[u8], p: Route) -> Result
             false => p,
         });
     }
-    // One that a mount of the kernel's files led to is not the text itself.
-    if raw.first() == Some(&b'/') && p == *raw {
+    // One that a mount of the kernel's files led to is not the text itself. One with
+    // a dot before a link, or from a root of its own, was taken through no link yet.
+    if raw.first() == Some(&b'/') && p == *raw && dotted == p && c.files.root() == b"/" {
         return Ok(p);
     }
     through_links_of(c, dotted)
@@ -3966,8 +3975,13 @@ fn last_link_past_magic(c: &Context<'_>, p: &Route) -> Result<Option<Route>, Err
     let Some((file, _)) = c.files.through_generated(p, true) else {
         return Ok(None);
     };
+    led_past(c, &file)
+}
+/// Where `file`, a path of the kernel's own `/proc` or `/dev`, goes on once a
+/// magic link on its way leads out of them: none where no link does.
+fn led_past(c: &Context<'_>, file: &Route) -> Result<Option<Route>, Errno> {
     let through = through_links_of(c, file.clone())?;
-    Ok((through != file).then_some(through))
+    Ok((through != *file).then_some(through))
 }
 /// [`Files::parent_linked`] for a call that makes or removes the
 /// last name, with a relative `raw` that goes up and into `/proc` or `/dev`
@@ -4155,10 +4169,11 @@ fn parent_named_through(c: &Context<'_>, dir: u64, raw: Vec<u8>) -> Result<Route
     }
     // An absolute way was taken through its links as it was read; where it goes
     // on from a link of a mounted `/proc`, those after that are still to go.
-    if !relative && p == named && named == raw {
+    if !relative && p == named && named == raw && dotted == p {
         return Ok(p);
     }
-    through_to_name(c, dotted.into_shown()).map(Route::from_root)
+    // The caller asks whether the mounts let those links be followed.
+    through_to_name_by(c, dotted.into_shown(), through_links_of).map(Route::from_root)
 }
 /// `EOPNOTSUPP` for a walk of `p` that follows a link in `/dev` from
 /// failfs's root: each one's target is absolute, and starts again at a
@@ -7330,6 +7345,11 @@ fn ustat(c: &Context<'_>, dev: u32, buf: u64) -> Result<u64, Errno> {
     output_struct(c, buf, &b)?;
     Ok(0)
 }
+/// Whether `flock` knows a request, and `None` for one with `LOCK_MAND`,
+/// whose locks Linux no longer has: it does nothing.
+fn flock_request(request: u64) -> Option<bool> {
+    (request & 32 == 0).then_some(matches!(request as u32 & !4, 1 | 2 | 8))
+}
 /// EBADF for a call that takes its descriptors as Linux's `fdget` does,
 /// which refuses an `O_PATH` one: reads and writes, `lseek`, `flock`,
 /// `getdents`, `sendfile` and `copy_file_range`, and `fcntl` but for the
@@ -7340,8 +7360,10 @@ fn ustat(c: &Context<'_>, dev: u32, buf: u64) -> Result<u64, Errno> {
 fn refuse_path_only(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<(), Errno> {
     let descriptors: &[u64] = match n {
         // read, readv, writev, pread64, pwrite64, preadv, pwritev, preadv2,
-        // pwritev2, lseek, flock, getdents, getdents64
-        0 | 8 | 17 | 18 | 19 | 20 | 73 | 78 | 217 | 295 | 296 | 327 | 328 => &a[..1],
+        // pwritev2, lseek, getdents, getdents64
+        0 | 8 | 17 | 18 | 19 | 20 | 78 | 217 | 295 | 296 | 327 | 328 => &a[..1],
+        // flock, which looks at its request first
+        73 if flock_request(a[1]) == Some(true) => &a[..1],
         // sendfile(out, in), copy_file_range(in, _, out)
         40 => &a[..2],
         326 => &[a[0], a[2]],
@@ -12609,6 +12631,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 _ => Err(Errno::EINVAL),
             }
         }
+        // The request before the descriptor.
+        73 if flock_request(a[1]).is_none() => Ok(0),
+        73 if flock_request(a[1]) == Some(false) => Err(Errno::EINVAL),
         73 => {
             let d = c.files.descriptor(a[0])?;
             // One opened neither to read nor to write takes no lock, though
@@ -13038,6 +13063,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 &c.process.credentials,
                 (old_dir, &old_raw),
                 (new_dir, &new_raw),
+                (&old, &new),
                 flags,
                 || mount_of_name(c, &old) == mount_of_name(c, &new),
             )?;
@@ -15625,7 +15651,17 @@ pub(crate) fn open_with(
     const O_TMPFILE: u32 = 0o20000000 | O_DIRECTORY;
     const O_CREAT: u32 = 0o100;
     let (p, mut shown) = match generated_place(c, &p, intent.may_follow()) {
-        Some((file, shown)) => (file, Some(shown)),
+        Some((file, shown)) => {
+            let past = none_free_first(
+                c,
+                reserve,
+                led_past(c, &file).map_err(|e| denied_first(c, dir, &raw, flags, e)),
+            )?;
+            match past {
+                Some(past) => (past, None),
+                None => (file, Some(shown)),
+            }
+        }
         None => (p, None),
     };
     REOPENED.set(None);
@@ -16221,7 +16257,7 @@ fn create_in_sticky(c: &Context<'_>, p: &Route, flags: u32) -> Result<Option<Fil
     // The open has read `p` already: this is no other path of the call's, for
     // which [`Files::jumped`] would take where that one led from it.
     let read = c.files.jumps.borrow().len();
-    let through = through_magic_links(c, p.clone());
+    let through = through_links_of(c, p.clone());
     c.files.jumps.borrow_mut().truncate(read);
     let Ok(p) = through else {
         return Ok(None);
@@ -20107,7 +20143,11 @@ fn may_follow_task_link(c: &Context<'_>, p: &[u8]) -> Result<(), Errno> {
 fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<(Route, FileStat), Errno> {
     let named = named_from(c, AT_FDCWD, &raw);
     let named = searched_first(c, AT_FDCWD, &raw, named)?;
-    let shown = generated_place(c, &named, true);
+    let shown = match generated_place(c, &named, true) {
+        // A name past a link of a process is looked up as any other is.
+        Some((file, _)) if !matches!(led_past(c, &file), Ok(None)) => None,
+        shown => shown,
+    };
     let p = match &shown {
         Some((file, _)) => {
             // The walk refuses a link of a `nosymfollow` mount, and asks each
@@ -20341,12 +20381,18 @@ fn exec_jumped(
     generated_directories_on_the_way(c, &p, true)?;
     for _ in 0..40 {
         // A symbolic link may have led to a magic link on the way.
-        let through = through_magic_links(c, p.clone())?;
+        let through = through_links_of(c, p.clone())?;
         if through != p {
             p = through;
             jumped = true;
         }
         if !Generated::of(&p).kernels() {
+            // So may one that the path ends in, by a `/proc` mounted elsewhere.
+            if follow && let Some(past) = last_link_past_magic(c, &p)? {
+                p = past;
+                jumped = true;
+                continue;
+            }
             let Err(error) = c.files.fs().metadata(&p, follow) else {
                 return Ok(jumped.then_some(p));
             };

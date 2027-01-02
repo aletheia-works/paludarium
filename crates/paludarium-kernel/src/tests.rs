@@ -3168,6 +3168,63 @@ fn set_and_get_robust_list_check_their_arguments() {
     );
 }
 
+/// `F_OFD_GETLK` of `F_UNLCK` tells of the description's own first record
+/// lock in the range, which `F_GETLK` refuses; a range that goes past the
+/// greatest offset from the file's position is `EOVERFLOW`; and `flock`
+/// looks at its request before its descriptor, and does nothing with
+/// `LOCK_MAND` (`own-lock-query.c`).
+#[test]
+fn a_description_asks_for_its_own_locks() {
+    let mut f = fixture();
+    let at = DATA + 0x600;
+    f.mem.write(GuestAddr(at), b"/locked\0").unwrap();
+    let fd = f.ret(2, &[at, 0o102, 0o600]);
+    let other = f.ret(2, &[at, 2, 0]);
+    let (unlocked, write) = (2, 1);
+    let lock = |f: &mut Fixture, fd, command, kind: u64, whence: u64, start: i64, len: i64| {
+        f.mem.write_u64(GuestAddr(at), kind | whence << 16).unwrap();
+        f.mem.write_u64(GuestAddr(at + 8), start as u64).unwrap();
+        f.mem.write_u64(GuestAddr(at + 16), len as u64).unwrap();
+        f.mem.write_u64(GuestAddr(at + 24), 0).unwrap();
+        let ret = f.ret(72, &[fd, command, at]);
+        let mut found = [0; 4];
+        for (n, word) in found.iter_mut().enumerate() {
+            *word = f.mem.read_u64(GuestAddr(at + 8 * n as u64)).unwrap();
+        }
+        (ret, found)
+    };
+    let (query, get, set) = (36, 5, 37);
+    for (start, len) in [(0, 10), (20, 5)] {
+        assert_eq!(lock(&mut f, fd, set, write, 0, start, len).0, 0);
+    }
+    let whoever = u64::from(u32::MAX);
+    for (start, len, expected) in [
+        (0, 0, [write, 0, 10, whoever]),
+        (12, 0, [write, 20, 5, whoever]),
+        (12, 3, [unlocked, 12, 3, 0]),
+    ] {
+        let found = lock(&mut f, fd, query, unlocked, 0, start, len);
+        assert_eq!(found, (0, expected), "{start}, {len}");
+        let found = lock(&mut f, other, query, unlocked, 0, start, len);
+        assert_eq!(found, (0, [unlocked, start as u64, len as u64, 0]));
+    }
+    let (invalid, over) = (errno(Errno::EINVAL), errno(Errno::EOVERFLOW));
+    assert_eq!(lock(&mut f, fd, get, unlocked, 0, 0, 0).0, invalid);
+    assert_eq!(lock(&mut f, fd, query, 3, 0, 0, 0).0, invalid);
+    assert_eq!(f.ret(8, &[fd, 10, 0]), 10);
+    for command in [query, get, set] {
+        assert_eq!(lock(&mut f, fd, command, write, 1, i64::MAX, 1).0, over);
+    }
+    for (fd, request, expected) in [
+        (99, 0, invalid),
+        (99, 64 | 2, invalid),
+        (99, 2, errno(Errno::EBADF)),
+        (99, 32 | 2, 0),
+        (fd, 32, 0),
+    ] {
+        assert_eq!(f.ret(73, &[fd, request]), expected, "{request}");
+    }
+}
 #[test]
 fn memory_locks_check_their_range_and_flags() {
     let mut f = fixture();

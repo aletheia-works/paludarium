@@ -1567,12 +1567,17 @@ struct Renamed {
 }
 
 impl Renamed {
-    /// Both names, or `EXDEV` with their directories on two mounts, bind
-    /// mounts of the same files too. None where a directory is not there or
-    /// a last name is no name, which the call finds.
-    fn of(files: &Files, old: (u64, &[u8]), new: (u64, &[u8])) -> Result<Option<Self>, Errno> {
-        let place = |(dir, raw): (u64, &[u8])| -> Option<(Route, Route)> {
-            let parent = crate::files::looked_up_at(files, &directory_of(files, dir, raw)?)?;
+    /// Both names, each as written and where the call found it, or `EXDEV`
+    /// with their directories on two mounts, bind mounts of the same files too.
+    /// None where a directory is not there or a last name is no name, which the
+    /// call finds.
+    fn of(
+        files: &Files,
+        old: (&[u8], &Route),
+        new: (&[u8], &Route),
+    ) -> Result<Option<Self>, Errno> {
+        let place = |(raw, found): (&[u8], &Route)| -> Option<(Route, Route)> {
+            let parent = crate::files::looked_up_at(files, &found.parent())?;
             let stat = files.fs().metadata(&parent, true).ok()?;
             if !last_is_name(raw) || stat.mode & TYPE != DIRECTORY {
                 return None;
@@ -1590,7 +1595,7 @@ impl Renamed {
         Ok(Some(Self {
             old: from,
             new: to,
-            slash: (slash_after_name(old.1), slash_after_name(new.1)),
+            slash: (slash_after_name(old.0), slash_after_name(new.0)),
         }))
     }
     /// What the lookups and a trailing slash say, before any permission to
@@ -1678,7 +1683,8 @@ impl RenameAccess {
     }
 }
 
-/// `rename`'s checks of the names, when both are on one filesystem (else
+/// `rename`'s checks of the names `old` and `new`, which the call found at
+/// `old_found` and `new_found`, when both are on one filesystem (else
 /// EXDEV, which the call finds first): its mount not read-only (`EROFS`,
 /// before the names are looked up), then what `do_renameat2` refuses
 /// before the security hooks see the rename. What the rename then asks of
@@ -1689,13 +1695,14 @@ pub(crate) fn rename(
     creds: &Credentials,
     old: (u64, &[u8]),
     new: (u64, &[u8]),
+    (old_found, new_found): (&Route, &Route),
     flags: u32,
     devices: impl Fn() -> bool,
 ) -> Result<Option<RenameAccess>, Errno> {
     let files = at.files();
     let from = search(at, creds, old.0, last_itself(old.1), false)?;
     let to = search(at, creds, new.0, last_itself(new.1), false)?;
-    let names = Renamed::of(files, old, new)?;
+    let names = Renamed::of(files, (old.1, old_found), (new.1, new_found))?;
     // `filename_renameat2`: two names in directories of one mount
     // (else EXDEV, which the call finds), then that mount writable.
     if files.fs().any_read_only()

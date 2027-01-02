@@ -673,14 +673,9 @@ still follow 7.0 and are moving to master
   - `execve` and `execveat` by a path that goes up out of `/proc`
     (`/proc/../tmp/name`), or by a relative one with a `..` after a link there
     (`proc/self/cwd/../name`);
-  - most calls by a path with a dot before a link of `/proc`
-    (`/proc/./self/fd/3/name`);
-  - `chdir` and `open` past a link of a `/proc` mounted at another place
-    (`/tmp/proc/self/fd/3/name`), where `rename` may be `EXDEV` too, and most
-    calls past one of the `/proc` in a process's own root;
-  - calls by a symbolic link whose text has a `..` after such a link there
-    (`/tmp/proc/self/cwd/../name`), and those of mounts and of BPF's pinned
-    objects by such a path itself.
+  - calls by a symbolic link whose text has a `..` after a link of a `/proc`
+    mounted at another place (`/tmp/proc/self/cwd/../name`), and those of mounts
+    and of BPF's pinned objects by such a path itself.
 - **Opens by a symbolic link into a `/proc` mounted at another place**: a slash
   after the link's text asks for no directory (a link to `/tmp/proc/version/` opens
   the file), and with `O_CREAT` the open may tell what is wrong past the link
@@ -2748,9 +2743,10 @@ still follow 7.0 and are moving to master
   new namespace, where Linux goes on in the mounts of the old one; so `mount`
   changes the new namespace's mount there, where Linux gives `EINVAL`. This is
   being implemented.
-  A name opened from a descriptor of a bind mount of `/proc` that goes on past a
-  link of a process's directory (`self/root/etc/passwd`) gives `ENOENT`, where
-  Linux opens the file it leads to. This is being implemented.
+  A name from a descriptor of a bind mount of `/proc` that is unmounted gives
+  `ENOENT` when it goes on past a link of a process's directory
+  (`self/root/etc/passwd`), where Linux finds the file it leads to. This is being
+  implemented.
   Where one `--mount` lies inside another, its place shows the outer one's own
   directory after `pivot_root` to another root and back, and in the namespace
   `open_tree` makes with `OPEN_TREE_NAMESPACE | AT_RECURSIVE`, where Linux shows

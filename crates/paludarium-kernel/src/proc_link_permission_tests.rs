@@ -199,33 +199,36 @@ const CALLS: [(&str, u64, [Argument; 5]); 34] = [
 ];
 
 /// The rows that differ from the file's own path, by each way through a link of
-/// `/proc`; and those of the ways that some calls do not find yet
-/// (`docs/guide/limitations.md`), of which only one that gives more than the
+/// `/proc`; and those of the programs and links with a `..` that are not found
+/// yet (`docs/guide/limitations.md`), of which only one that gives more than the
 /// path does counts.
 fn differing(user: u32, chroot: bool) -> Vec<String> {
     const ENOENT: i64 = -2;
     let mut t = Table::new(chroot);
     let (fd, pid, base) = (t.fd, t.pid, t.base);
     let mut ways = vec![
-        (format!("/proc/self/fd/{fd}"), !chroot),
-        (format!("/proc/{pid}/fd/{fd}"), !chroot),
-        ("/proc/self/cwd".to_string(), !chroot),
-        (format!("/proc/self/root{base}/w"), !chroot),
-        (format!("/proc/self/fd/../fd/{fd}"), false),
-        (format!("/proc/..{base}/w"), !chroot),
-        (format!("/dev/./..{base}/w"), !chroot),
-        (format!("/proc/self/../..{base}/w"), !chroot),
-        (format!("/proc/./self/fd/{fd}"), false),
-        (format!("/proc/self/fd/{fd}/../w"), !chroot),
-        ("/proc/self/cwd/../w".to_string(), !chroot),
+        format!("/proc/self/fd/{fd}"),
+        format!("/proc/{pid}/fd/{fd}"),
+        "/proc/self/cwd".to_string(),
+        format!("/proc/self/root{base}/w"),
+        format!("/proc/self/fd/../fd/{fd}"),
+        format!("/proc/..{base}/w"),
+        format!("/proc/self/../..{base}/w"),
+        format!("/proc/./self/fd/{fd}"),
+        format!("/proc/self/fd/{fd}/../w"),
+        "/proc/self/cwd/../w".to_string(),
     ];
     if !chroot {
-        ways.push((format!("/proc/thread-self/fd/{fd}"), true));
-        ways.push((format!("/dev/fd/{fd}"), true));
-        ways.push((format!("/tmp/proc/self/fd/{fd}"), false));
-        ways.push((format!("/tmp/proc/self/fd/{fd}/../w"), false));
-        ways.push(("/tmp/proc/self/root/../tmp/w".to_string(), false));
+        ways.push(format!("/proc/thread-self/fd/{fd}"));
+        // There is no `/dev` under the other root.
+        ways.push(format!("/dev/fd/{fd}"));
+        ways.push(format!("/dev/./..{base}/w"));
+        ways.push(format!("/tmp/proc/self/fd/{fd}"));
+        ways.push(format!("/tmp/proc/self/fd/{fd}/../w"));
+        ways.push("/tmp/proc/self/root/../tmp/w".to_string());
     }
+    // A `..` after a link.
+    let past = [format!("/{fd}/../"), "/cwd/../".into(), "/root/../".into()];
     let mut wrong = Vec::new();
     for (directory, _) in DIRECTORIES {
         for name in ["file", "secret", "own", "link", "new", "sub"] {
@@ -234,7 +237,7 @@ fn differing(user: u32, chroot: bool) -> Vec<String> {
             let own = t.calls(user, directory, &format!("{base}/w/{below}"), None);
             // The same by a link that ends in it, where a call follows it.
             let own_linked = t.calls(user, directory, &to, Some(&format!("{base}/w/{below}")));
-            for (i, (way, found)) in ways.iter().enumerate() {
+            for (i, way) in ways.iter().enumerate() {
                 // Each way in one directory at least, the first in all.
                 if i > 0 && directory == "search" || i % 2 == 1 && directory == "read" {
                     continue;
@@ -251,9 +254,14 @@ fn differing(user: u32, chroot: bool) -> Vec<String> {
                     let got = t.calls(user, directory, &path, by);
                     for (i, (call, ..)) in CALLS.iter().enumerate() {
                         let (got, expected) = (got[i], expected[i]);
-                        // A program is not found yet by a path with a `..`.
+                        // A program is not found yet by a path with a `..`, nor
+                        // a name by a link whose text has one after a link of a
+                        // `/proc` mounted at another place.
                         let program = call.starts_with("execve") && way.contains("..");
-                        let fine = if *found && !program {
+                        let mounted = chroot || way.starts_with("/tmp");
+                        let linked = mounted && past.iter().any(|past| way.contains(past));
+                        let found = !program && !(linked && shape.ends_with("a link"));
+                        let fine = if found {
                             got == expected
                         } else {
                             expected != EACCES && (expected == 0 || got != 0)

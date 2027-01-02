@@ -2896,7 +2896,12 @@ impl Kernel {
                 thread.state.signal_mask &= !signals::unblockable();
             }
             if action.flags & signals::SA_RESETHAND != 0 {
-                self.group.set_action(number, SignalAction::default());
+                // `get_signal`: its flags and its mask stay.
+                let undone = SignalAction {
+                    handler: 0,
+                    ..action
+                };
+                self.group.set_action(number, undone);
             }
             if forced {
                 // Delivered before the handler runs, as Linux's loop on the

@@ -1575,6 +1575,9 @@ pub struct Kernel {
     /// replaced has gone ([`Kernel::exec_finished`]).
     exec_closes: Option<processes::ExecOpens>,
     vfork_release: Option<Arc<AtomicBool>>,
+    /// What the thread's own exec or exit sets, where `CLONE_VFORK` made it
+    /// (Linux's `vfork_done` of a thread).
+    thread_release: Option<Arc<AtomicBool>>,
     vfork_wait: Option<Arc<AtomicBool>>,
     /// System-call numbers the guest called that are not in the table,
     /// shared by every thread and process (diagnostics only).
@@ -1657,6 +1660,7 @@ impl Kernel {
             exec_memory: None,
             exec_closes: None,
             vfork_release: None,
+            thread_release: None,
             vfork_wait: None,
             unimplemented: Arc::default(),
             task: None,
@@ -1971,7 +1975,13 @@ impl Kernel {
     /// begun the end, or a fatal signal been sent, while this one was in a
     /// tracer's stop with a signal of its own.
     fn group_exit(&mut self, thread: &mut Thread, mem: &AddressSpace) -> Option<Next> {
-        let status = self.group.status()?;
+        // Or another's exec ends it, its `SIGKILL` too.
+        let retired = || {
+            self.group
+                .retired(thread.tid)
+                .then_some(ExitStatus::Exited(0))
+        };
+        let status = self.group.status().or_else(retired)?;
         self.fixup_robust_unlock(thread, mem);
         Some(Next::Exit(status))
     }

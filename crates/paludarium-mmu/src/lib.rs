@@ -3141,6 +3141,12 @@ pub trait PageSource: Send + Sync {
         let _ = length;
         true
     }
+    /// Whether the memory's file finds the place of its mappings itself
+    /// (`f_op->get_unmapped_area`), where neither shmem's nor a disk file
+    /// system's: an `mremap` moves such a mapping alone.
+    fn places(&self) -> bool {
+        false
+    }
     /// Whether the memory is the vDSO's code, whose place the space keeps
     /// ([`AddressSpace::vdso`]) as an `mremap` moves it.
     fn vdso(&self) -> bool {
@@ -7982,15 +7988,16 @@ impl AddressSpaceData {
 
     /// `mremap`, with Linux's checks in Linux's order: resizes the mapping
     /// at `addr`, growing it in place when the pages after it are free, else
-    /// moving it as `how` allows. A grown or moved range must lie in one
+    /// moving it as `how` allows. A range that grows, or moves but for
+    /// `MREMAP_FIXED` with its own length ([`Self::pieces`]), must lie in one
     /// Linux VMA (`EFAULT`). A file mapping grows over more of its file,
-    /// whose pages it reads on first touch. Moving a range that spans
-    /// several VMAs with `MREMAP_FIXED`, which recent Linux allows, gives
-    /// `EFAULT`. The caller may have `lock_limit` pages locked
+    /// whose pages it reads on first touch. The caller may have `lock_limit` pages locked
     /// (RLIMIT_MEMLOCK, `u64::MAX` with `CAP_IPC_LOCK`): a locked VMA that
     /// grows or moves to another length takes the difference under it
     /// (`mlock_future_ok`, `EAGAIN`), once the VMA was found fit to remap
-    /// and before the new range is looked at (`check_prep_vma`).
+    /// and before the new range is looked at (`check_prep_vma`). `moves`
+    /// takes from where to where, and how much, each of several VMAs moved,
+    /// those before one that fails too, and nothing when it is one alone.
     pub fn remap_locking(
         &mut self,
         addr: GuestAddr,
@@ -7998,6 +8005,7 @@ impl AddressSpaceData {
         new_len: u64,
         how: Remap,
         lock_limit: u64,
+        moves: &mut Vec<(u64, u64, u64)>,
     ) -> Result<GuestAddr, Errno> {
         // PAGE_ALIGN wraps: a length in the last page becomes 0.
         let align = |len: u64| len.wrapping_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
@@ -8029,6 +8037,106 @@ impl AddressSpaceData {
         if self.vmas_at_least(self.max_map_count() - room + 1) {
             return Err(Errno::ENOMEM);
         }
+        let pieces = self.pieces(addr.0, old_len, new_len, &how);
+        if pieces.is_empty() {
+            let at = self.remap_one(addr, (old_len, new_len), how, lock_limit)?;
+            self.moved(addr.0, at.0, (old_len, new_len), how.keep_old);
+            return Ok(at);
+        }
+        for (i, &(from, len)) in pieces.iter().enumerate() {
+            if !self.moves_with_others(from) {
+                return Err(Errno::EFAULT);
+            }
+            let to = GuestAddr(how.new_addr.0 + (from - addr.0));
+            // The first had its room above, where more is asked for than in
+            // `prep_move_vma`, which asks it for each of the others once its
+            // target is free.
+            let (locked, sealed) = self
+                .mapping_at(from)
+                .map_or((false, false), |m| (m.locked.is_some(), m.sealed));
+            let room = if how.keep_old && locked { 3 } else { 2 };
+            if i > 0 && !sealed && self.vmas_at_least(self.max_map_count() - room + 1) {
+                self.unmap(to, len)?;
+                return Err(Errno::ENOMEM);
+            }
+            let how = Remap {
+                new_addr: to,
+                ..how
+            };
+            self.remap_one(GuestAddr(from), (len, len), how, lock_limit)?;
+            self.moved(from, to.0, (len, len), how.keep_old);
+            moves.push((from, to.0, len));
+        }
+        Ok(how.new_addr)
+    }
+
+    /// The VMAs, as their start and length within `[addr, addr + old_len)`,
+    /// that an `mremap` moves one after another, each as far from the new
+    /// address as it is from `addr`, with the gaps between and after them
+    /// left as they are (`remap_move`): with `MREMAP_FIXED` and the length
+    /// kept, where the VMA at `addr` ends before the range does. None for
+    /// any other, which is of that one VMA.
+    #[must_use]
+    pub fn pieces(&self, addr: u64, old_len: u64, new_len: u64, how: &Remap) -> Vec<(u64, u64)> {
+        let end = addr.saturating_add(old_len);
+        let first = self.region_at(addr).map(|(_, end)| end);
+        if !how.fixed || old_len != new_len || first.is_none_or(|first| first >= end) {
+            return Vec::new();
+        }
+        let mut pieces = Vec::new();
+        let mut at = addr;
+        while at < end {
+            let Some((_, stop)) = self.region_at(at) else {
+                match self.mappings.range(at..end).next() {
+                    Some((&next, _)) => at = next,
+                    None => break,
+                }
+                continue;
+            };
+            let stop = stop.min(end);
+            pieces.push((at, stop - at));
+            at = stop;
+        }
+        pieces
+    }
+
+    /// Whether the VMA at `addr` may be one of several that an `mremap`
+    /// moves (`vma_multi_allowed`): not one that a `userfaultfd` has, nor
+    /// one whose file places its mappings itself.
+    fn moves_with_others(&self, addr: u64) -> bool {
+        self.mapping_at(addr).is_some_and(|m| m.userfault.is_none())
+            && !self.shared_at(addr).is_some_and(|shared| {
+                let source = shared.pages.source();
+                source.is_some_and(|source| source.places())
+            })
+    }
+
+    /// Ends the move of a range, whose lengths before and after `len` gives,
+    /// from `from` to `to`.
+    fn moved(&mut self, from: u64, to: u64, len: (u64, u64), keep_old: bool) {
+        self.merged(to, to.saturating_add(len.1));
+        // `copy_vma` does not merge what `MREMAP_DONTUNMAP` moves with
+        // the VMA it leaves (Linux master, since its 838bb60dc215).
+        if keep_old {
+            if from.saturating_add(len.0) == to {
+                self.keep_apart(to);
+            }
+            if to.saturating_add(len.1) == from {
+                self.keep_apart(from);
+            }
+        }
+    }
+
+    /// [`Self::remap_locking`] of a range in the one VMA at `addr`, whose
+    /// lengths are whole pages and whose arguments have been checked.
+    fn remap_one(
+        &mut self,
+        addr: GuestAddr,
+        (old_len, new_len): (u64, u64),
+        how: Remap,
+        lock_limit: u64,
+    ) -> Result<GuestAddr, Errno> {
+        let new_addr = (how.fixed || how.keep_old).then_some(how.new_addr.0);
         // A sealed VMA is not remapped (`check_prep_vma`).
         if self.mapping_at(addr.0).ok_or(Errno::EFAULT)?.sealed {
             return Err(Errno::EPERM);
@@ -12979,7 +13087,7 @@ impl AddressSpace {
         new_len: u64,
         how: Remap,
     ) -> Result<GuestAddr, Errno> {
-        self.remap_locking(addr, old_len, new_len, how, u64::MAX)
+        self.remap_locking(addr, old_len, new_len, how, u64::MAX, &mut Vec::new())
     }
     /// See [`AddressSpaceData::remap_locking`].
     pub fn remap_locking(
@@ -12989,23 +13097,21 @@ impl AddressSpace {
         new_len: u64,
         how: Remap,
         lock_limit: u64,
+        moves: &mut Vec<(u64, u64, u64)>,
     ) -> Result<GuestAddr, Errno> {
         let mut data = self.locked();
-        let result = data.remap_locking(addr, old_len, new_len, how, lock_limit);
-        if let Ok(at) = result {
-            data.merged(at.0, at.0.saturating_add(new_len));
-            // `copy_vma` does not merge what `MREMAP_DONTUNMAP` moves with
-            // the VMA it leaves (Linux master, since its 838bb60dc215).
-            if how.keep_old {
-                if addr.0.saturating_add(old_len) == at.0 {
-                    data.keep_apart(at.0);
-                }
-                if at.0.saturating_add(new_len) == addr.0 {
-                    data.keep_apart(addr.0);
-                }
-            }
-        }
-        result
+        data.remap_locking(addr, old_len, new_len, how, lock_limit, moves)
+    }
+    /// See [`AddressSpaceData::pieces`], for lengths of whole pages.
+    #[must_use]
+    pub fn remap_pieces(
+        &self,
+        addr: GuestAddr,
+        old_len: u64,
+        new_len: u64,
+        how: &Remap,
+    ) -> Vec<(u64, u64)> {
+        self.locked().pieces(addr.0, old_len, new_len, how)
     }
     /// See [`AddressSpaceData::covers`].
     pub fn covers(&self, addr: GuestAddr, len: u64) -> Result<bool, Errno> {

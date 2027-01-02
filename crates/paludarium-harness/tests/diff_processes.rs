@@ -943,6 +943,7 @@ mod linux {
         by_proc_links_shm => ("by-proc-links-shm", "by-proc-links", root),
         // Limits the namespaces and tasks of a user, which needs root.
         clone_base_order => ("clone-base-order", "clone-base-order", root),
+        clone_flags => ("clone-flags", "clone-flags"),
         clone_high_bits => ("clone-high-bits", "process"),
         clone_parent => ("clone-parent", "clone-parent"),
         clone_sighand => ("clone-sighand", "process"),
@@ -1357,6 +1358,7 @@ mod linux {
         // Makes IPC and network namespaces of its own, for the namespace's default limits, and
         // becomes an unprivileged user.
         mqueue_wait => ("mqueue-wait", "mqueue", root),
+        mremap_several => ("mremap-several", "mremap-several"),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         multicast_groups => ("multicast-groups", "multicast-groups", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
@@ -1773,6 +1775,8 @@ mod linux {
         // LANDLOCK_PERMISSION_CAPABILITY_USE (Landlock's ABI version 12). Uses
         // capabilities, as root.
         processes_landlock_capabilities => ("landlock-capabilities", "landlock-latest", root, latest),
+        // Mounts in a mount namespace of its own, which takes CAP_SYS_ADMIN.
+        processes_landlock_exec_by_link => ("landlock-exec-by-link", "landlock-exec-by-link", root),
         // A mount namespace of its own, and AT_EMPTY_PATH, as root.
         processes_landlock_first_name => ("landlock-first-name", "landlock-first-name", root),
         // Mounts file systems, as root.
@@ -2282,6 +2286,8 @@ mod linux {
         // Linux master takes SO_RIGHTS_NOTRUNC, which 7.0 refuses
         // (ENOPROTOOPT).
         processes_unix_rights_notrunc => ("unix-rights-notrunc", "process", latest),
+        // Makes network namespaces, and becomes another user.
+        processes_unix_socket_options => ("unix-socket-options", "process", root),
         processes_unix_socketpair => ("unix-socketpair", "process"),
         // Linux master keeps the thread that wrote or made a pair: 7.0 has no
         // SO_PASSPIDFD_THREAD, SCM_PIDFD_THREAD or SO_PEERPIDFD_THREAD.
@@ -2417,6 +2423,8 @@ mod linux {
         rename_dots => ("rename-dots", "rename-dots", root),
         // Mounts a tmpfs in a mount namespace of its own, and becomes another user.
         rename_link_order => ("rename-link-order", "rename-link-order", root),
+        // Its root in a directory that is renamed is made by chroot.
+        rename_spelled => ("rename-spelled", "rename-spelled", root),
         // Linux master keeps to the hop found through the device named (d25e7e9d8a6c);
         // makes a network namespace with a veth pair (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         route6_named_device => ("route6-named-device", "route6-named-device", root, latest),

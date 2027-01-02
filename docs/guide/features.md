@@ -1589,6 +1589,30 @@ kernel.
   `SO_DEBUG` on needs `CAP_NET_ADMIN` in the first user namespace, and is
   `EACCES` without it. A negative `SO_BUSY_POLL` is `EINVAL`.
 
+- The options that do nothing for an AF_UNIX socket on Linux are kept and
+  given back: `SO_RXQ_OVFL`, `SO_WIFI_STATUS`, `SO_NOFCS`, `SO_RCVMARK`,
+  `SO_RCVPRIORITY`, `SO_MAX_PACING_RATE`, `SO_TXTIME`, `SO_BINDTODEVICE`,
+  `SO_BINDTOIFINDEX`, `SO_PREFER_BUSY_POLL` and `SO_BUF_LOCK`, which a size
+  set by `SO_SNDBUF` or `SO_RCVBUF` turns on too. `SO_BUSY_POLL_BUDGET` and
+  `SO_CNX_ADVICE` are taken and cannot be read (`ENOPROTOOPT`). Turning
+  `SO_PREFER_BUSY_POLL` on and raising `SO_BUSY_POLL_BUDGET` need
+  `CAP_NET_ADMIN` in the first user namespace, on an internet socket too; a
+  clock for `SO_TXTIME` but the monotonic one needs it over the socket's
+  network namespace, and binding a socket to another device than it has
+  needs `CAP_NET_RAW` there (`EPERM`). `SO_SELECT_ERR_QUEUE` makes an error
+  of a datagram or packet socket show as `POLLPRI` too. What Linux gives to
+  TCP alone is refused: `SO_ZEROCOPY`, `SO_TXREHASH` and `SO_RESERVE_MEM`
+  with `EOPNOTSUPP`, and `SO_DEVMEM_DONTNEED` with `EBADF`. The program of a
+  `SO_REUSEPORT` group is checked and then refused (`EINVAL`), as the socket
+  is in none.
+
+- `SO_PEERNAME` of an AF_UNIX socket gives the address `getpeername` does,
+  in no more room than it takes (`EINVAL`); `SO_PEERGROUPS` the
+  supplementary groups that the other end's process had when it listened,
+  connected or made the pair (`ENODATA` for no other end, and `ERANGE`, with
+  the length they take, for too little room); `SO_MEMINFO` the sizes and use
+  of its memory, as `ss` shows them; and `SO_INCOMING_NAPI_ID` 0.
+
 - `SO_RCVTIMEO` and `SO_SNDTIMEO` (and their `_NEW` forms) limit how long a
   blocking `recv`, `read`, `send` or `write` on the socket waits, as on
   Linux: past the limit it gives `EAGAIN`, or what it moved, and
@@ -1897,14 +1921,19 @@ kernel.
 - `mremap` grows a mapping in place when the pages after it are free, and
   otherwise moves it with its contents under `MREMAP_MAYMOVE`; `MREMAP_FIXED`
   and `MREMAP_DONTUNMAP` work too. Shared memory stays shared with a `fork`ed
-  process when it moves. Shared anonymous memory and a System V segment keep the
-  size they were made with: a mapping that grows past it, or that
-  `remap_file_pages` moves over, gives `SIGBUS` there. A file mapping grows over more of the file, whose
-  pages it reads when they are first touched, and moving a range that spans
-  several mappings with `MREMAP_FIXED`, which recent Linux allows, gives
-  `EFAULT`. The rings of AIO, `io_uring` and perf events are fixed mappings
-  (`VM_DONTEXPAND`): they do not grow (`EFAULT`) or stay behind a move
-  (`MREMAP_DONTUNMAP`, `EINVAL`), and an AIO ring moves only whole, as
+  process when it moves. Shared anonymous memory and a System V segment keep
+  the size they were made with: a mapping that grows past it, or that
+  `remap_file_pages` moves over, gives `SIGBUS` there. A file mapping grows
+  over more of the file, whose
+  pages it reads when they are first touched. With `MREMAP_FIXED` and the
+  length kept, a range of several mappings moves as one (Linux 6.17): each
+  lands as far from the others as it was, and what lies at the new place
+  between them stays. A range that starts in a gap is `EFAULT`, and so is a
+  mapping among others that a `userfaultfd` has, or that is an `io_uring`
+  ring's or a BPF map's; one that is sealed is `EPERM`; those before it have
+  moved by then. The rings of AIO, `io_uring` and perf events are fixed
+  mappings (`VM_DONTEXPAND`): they do not grow (`EFAULT`) or stay behind a
+  move (`MREMAP_DONTUNMAP`, `EINVAL`), and an AIO ring moves only whole, as
   Linux master's `aio_ring_mremap` has it (`EINVAL` once the target is
   free and what a shrink drops is gone), with its context.
 
@@ -10262,6 +10291,11 @@ kernel.
   time given. Timers are
   not inherited by `fork` and are deleted by `execve`. `rt_sigtimedwait` also
   takes blocked signals pending for the whole process.
+
+- `clone` ignores the exit signal that the low byte of a thread's flags names.
+  A thread may have `CLONE_VFORK` too: its maker sleeps until the thread ends
+  or runs another program, and it keeps its maker's alternate signal stack, as
+  the child of a vfork does.
 
 - `clone3` checks its `struct clone_args` as Linux does (`E2BIG` for a
   longer struct whose extra part is not zero) and then runs as the `clone` it

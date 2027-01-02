@@ -4256,6 +4256,13 @@ impl Kernel {
             self.processes.changed().notify();
         }
     }
+    /// Lets the thread go on that made this one with `CLONE_VFORK`.
+    pub(crate) fn release_vfork_thread(&self) {
+        if let Some(release) = &self.thread_release {
+            release.store(true, Ordering::SeqCst);
+            self.processes.changed().notify();
+        }
+    }
     pub fn abandon_child(&mut self, pid: u32, tid: u32) {
         if pid == self.process.pid {
             self.abandon_thread(tid);
@@ -4281,7 +4288,11 @@ impl Kernel {
         let _attached = paludarium_host::blocked::attach(self.inbox.blocked_flag());
         loop {
             let ticket = self.processes.changed().value();
-            if release.load(Ordering::SeqCst) || self.group.status().is_some() {
+            // Another thread's exec ends this one, its `SIGKILL` on Linux.
+            if release.load(Ordering::SeqCst)
+                || self.group.status().is_some()
+                || self.group.retired(thread.tid)
+            {
                 return Ok(());
             }
             if kill.load(Ordering::SeqCst) {
@@ -5829,8 +5840,11 @@ impl Kernel {
             group.seccomp_threads().insert(pid, state.seccomp.clone());
         }
         state.clear_child_tid = if flags & 0x200000 != 0 { a[3] } else { 0 };
-        if flags & 0x100 != 0 {
+        // `sas_ss_reset`, but not for a vfork, whose maker sleeps on.
+        if flags & 0x4100 == 0x100 {
             state.alt_stack = crate::AltStack::default();
+        }
+        if flags & 0x100 != 0 {
             // A child sharing the memory registers its own rseq area, as
             // Linux's rseq_fork gives a CLONE_VM child none.
             state.rseq = None;
@@ -5903,6 +5917,7 @@ impl Kernel {
             exec_memory: None,
             exec_closes: None,
             vfork_release: release.clone(),
+            thread_release: None,
             vfork_wait: None,
             unimplemented: self.unimplemented.clone(),
             task: None,
@@ -6999,11 +7014,16 @@ impl Kernel {
                 name,
                 entry,
                 removed,
+                above,
             } => {
                 let mut c = self.exec_context(thread, mem, n);
                 let creds = &c.process.credentials;
-                let (stat, readable, device) =
-                    check_held(c.files, creds, &file, removed.as_deref())?;
+                let (stat, readable, device) = check_held(
+                    c.files,
+                    creds,
+                    &file,
+                    (removed.as_deref(), above.as_deref()),
+                )?;
                 // `do_open_execat` opens the descriptor's file again.
                 let open = crate::inotify::Closing::of_handle(
                     &c.files.caches,
@@ -7397,11 +7417,16 @@ impl Kernel {
                     file,
                     name,
                     removed,
+                    above,
                     ..
                 } => {
                     let creds = &c.process.credentials;
-                    let (stat, may_read, device) =
-                        check_held(c.files, creds, &file, removed.as_deref())?;
+                    let (stat, may_read, device) = check_held(
+                        c.files,
+                        creds,
+                        &file,
+                        (removed.as_deref(), above.as_deref()),
+                    )?;
                     let (caches, fs) = (&c.files.caches, c.files.fs());
                     let open = crate::inotify::Closing::of_handle(
                         caches,
@@ -7774,6 +7799,7 @@ impl Kernel {
         // Its credentials are in force: who asks from here on asks of them.
         drop(looked);
         self.release_vfork();
+        self.release_vfork_thread();
         Ok((closed, image.fails || copy_failed || overcommitted))
     }
 }
@@ -8202,9 +8228,14 @@ fn take_interpreter(
             name,
             entry,
             removed,
+            above,
         } => {
-            let (stat, may_read, device) =
-                check_held(c.files(), c.credentials(), &file, removed.as_deref())?;
+            let (stat, may_read, device) = check_held(
+                c.files(),
+                c.credentials(),
+                &file,
+                (removed.as_deref(), above.as_deref()),
+            )?;
             let files = c.files();
             let open = crate::inotify::Closing::of_handle(
                 &files.caches,
@@ -8517,12 +8548,12 @@ fn exec_open(
 /// that had the path `removed`) before it runs it, as the program or as an
 /// interpreter, as Linux's `do_open_execat` checks the file a descriptor's
 /// link leads to: its status, whether the caller may read it, and the device
-/// it is on.
+/// it is on. `above` are the objects that Landlock's rules may name.
 fn check_held(
     files: &crate::files::Files,
     creds: &crate::credentials::Credentials,
     file: &Arc<dyn paludarium_host::FileHandle>,
-    removed: Option<&[u8]>,
+    (removed, above): (Option<&[u8]>, Option<&[crate::landlock::Object]>),
 ) -> Result<(paludarium_host::FileStat, bool, u64), Errno> {
     let stat = file.stat()?;
     let on = |path: &[u8]| files.fs().device_at(&Route::from_root(path), false);
@@ -8538,10 +8569,14 @@ fn check_held(
     crate::permissions::permission(creds, &stat, crate::permissions::MAY_EXEC)?;
     let readable =
         crate::permissions::permission(creds, &stat, crate::permissions::MAY_READ).is_ok();
-    // Landlock's check of the open for execution, which for a removed file
-    // walks up from where it was, the file itself still the object it was
-    // (a memfd is in no hierarchy).
-    if let Some(path) = removed {
+    // Landlock's check of the open for execution, of the file and what is
+    // above it, wherever it is now; where nothing tells that, up from where it
+    // was, the file itself still the object it was (a memfd is in no
+    // hierarchy).
+    let request = crate::landlock::READ_FILE | crate::landlock::EXECUTE;
+    if let Some(above) = above {
+        crate::landlock::check_among(&creds.landlock, above.iter().copied(), request)?;
+    } else if let Some(path) = removed {
         let device = on(path);
         let object = |p: &Route| {
             if *p == path {
@@ -8554,7 +8589,7 @@ fn check_held(
             &creds.landlock,
             crate::landlock::Identity::on(files, &object),
             &Route::from_root(path),
-            crate::landlock::READ_FILE | crate::landlock::EXECUTE,
+            request,
         )?;
     }
     // A memfd is on a device of its own, a secret or huge one on its file

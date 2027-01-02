@@ -1148,6 +1148,65 @@ fn a_clone_takes_an_fs_base_below_the_end_of_user_space() {
     assert_eq!(thread.cpu.fs_base, 0x7fff_ffff_efff);
 }
 
+/// The flags of `clone` that are a process's too: a thread has them, and its
+/// low byte is a signal that says nothing. One made with `CLONE_VFORK` has its maker sleep
+/// until it ends, and keeps its maker's alternate stack, as a process does.
+#[test]
+fn a_thread_is_made_with_any_exit_signal_and_as_a_vfork() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const THREAD: u64 = 0x10900;
+    const VFORK: u64 = 0x4000;
+    const VM: u64 = 0x100;
+    let stack = AltStack {
+        sp: DATA,
+        flags: 0,
+        size: 4096,
+    };
+    for (flags, keeps) in [
+        (THREAD, false),
+        (THREAD | 17, false),
+        (THREAD | 64, false),
+        (THREAD | 0x2000, false),
+        (THREAD | 0x80_0000, false),
+        (THREAD | VFORK, true),
+        (THREAD | VFORK | 17, true),
+        // Processes.
+        (17, true),
+        (VM | 17, false),
+        (VM | VFORK | 17, true),
+        (VFORK | 17, true),
+    ] {
+        let mut f = fixture();
+        f.thread.state.alt_stack = stack;
+        let child = f.ret(56, &[flags, DATA + 0x1000, 0, 0, 0]);
+        assert!((child as i64) > 0, "{flags:#x}: {}", child as i64);
+        let (mut kernel, mut thread) = f.kernel.take_child().unwrap();
+        let left = if keeps { stack } else { AltStack::default() };
+        assert_eq!(thread.state.alt_stack, left, "{flags:#x}");
+        if flags & (VFORK | 0x10000) != VFORK | 0x10000 {
+            continue;
+        }
+        // Its maker is not let go of before the thread ends.
+        let (kill, over) = (AtomicBool::new(false), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                over.store(true, Ordering::SeqCst);
+                kernel.finish_thread(&mut thread, &f.mem);
+            });
+            f.kernel.child_started(&mut f.thread, true, &kill).unwrap();
+            assert!(over.load(Ordering::SeqCst), "{flags:#x}");
+        });
+    }
+    // What is no signal is no exit signal, of a thread neither.
+    for byte in [65, 0x7f, 0x80, 0xff] {
+        for flags in [byte, VM | byte, THREAD | byte] {
+            let got = fixture().ret(56, &[flags, DATA + 0x1000, 0, 0, 0]);
+            assert_eq!(got, Errno::EINVAL.to_syscall_return(), "{flags:#x}");
+        }
+    }
+}
+
 /// The base of a `clone` is looked at as `copy_thread` does: after the limit
 /// on tasks and the new namespaces, whose errors come first, and before the
 /// task has an ID. Its stack is where the caller says, whatever is there.
@@ -30361,6 +30420,46 @@ fn a_removed_working_directory_has_no_names() {
         assert_eq!(call(&mut f, 84, b"/tmp/e/u", 0), 0);
         assert_eq!(call(&mut f, 84, b"/tmp/e", 0), 0);
     }
+}
+/// A rename moves the working directory to where the new name is, however
+/// that is spelled: with `..` or a link in it, and when the link goes.
+#[test]
+fn a_rename_spelled_otherwise_moves_the_working_directory() {
+    let mut f = fixture();
+    let call = |f: &mut Fixture, number: u64, first: &[u8], second: &[u8]| {
+        for (at, name) in [(DATA, first), (DATA + 0x800, second)] {
+            f.mem.write(GuestAddr(at), &[name, b"\0"].concat()).unwrap();
+        }
+        let second = if second.is_empty() {
+            0o755
+        } else {
+            DATA + 0x800
+        };
+        f.ret(number, &[DATA, second, 0])
+    };
+    for dir in [&b"/tmp/d"[..], b"/tmp/d/w", b"/tmp/d/w/in"] {
+        assert_eq!(call(&mut f, 83, dir, b""), 0);
+    }
+    assert_eq!(call(&mut f, 88, b"d", b"/tmp/l"), 0);
+    for below in [&b""[..], b"/in"] {
+        assert_eq!(call(&mut f, 80, &[b"/tmp/d/w", below].concat(), b""), 0);
+        for (from, to, at) in [
+            (&b"/tmp/d/w"[..], &b"/tmp/d/../d/v"[..], &b"/tmp/d/v"[..]),
+            (b"/tmp/l/v", b"/tmp/./d//w", b"/tmp/d/w"),
+            (b"/tmp/d/w", b"/tmp/l/v", b"/tmp/d/v"),
+            (b"/tmp/d/../l/v", b"/tmp/d/w", b"/tmp/d/w"),
+        ] {
+            assert_eq!(call(&mut f, 82, from, to), 0);
+            let at = [at, below, b"\0"].concat();
+            assert_eq!(f.ret(79, &[DATA + 0x1000, 256]), at.len() as u64);
+            let mut cwd = vec![0; at.len()];
+            f.mem.read(GuestAddr(DATA + 0x1000), &mut cwd).unwrap();
+            assert_eq!(cwd, at, "{}", String::from_utf8_lossy(to));
+        }
+    }
+    assert_eq!(call(&mut f, 82, b"/tmp/d/w", b"/tmp/l/v"), 0);
+    assert_eq!(call(&mut f, 87, b"/tmp/l", b""), 0);
+    assert_eq!(call(&mut f, 84, b"../in", b""), 0);
 }
 /// A directory a descriptor holds is named where a rename moved it, by
 /// itself or with the directory above it, as Linux's `d_move` moves its

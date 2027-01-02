@@ -12223,12 +12223,11 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let locks = processes.locks();
             let request = (a[1] & 4 == 0).then(|| locks.blocked().request());
             loop {
-                let result = d.file.flock(a[1] as u32);
-                locks.flocked(
+                let result = locks.flocked(
                     (&d.file, key),
                     (c.process.pid, crate::syscalls::cpu(c)),
                     a[1] as u32,
-                    result,
+                    d.file.flock(a[1] as u32),
                     request.as_ref(),
                 );
                 let Some(request) = &request else {

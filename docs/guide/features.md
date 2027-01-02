@@ -1013,7 +1013,10 @@ kernel.
   `locks_wake_up_blocks` does, even before the waiter runs again. A wait
   for a record lock or a `flock` lock that conflicts with an earlier one
   for the same lock is behind that one, which gets the lock first
-  (`__locks_insert_block`). The
+  (`__locks_insert_block`). `flock` takes a file of any kind, and two
+  descriptions of one inode are in each other's way: the two ends of a pipe,
+  two opens of `/dev/null`, and any two of the files that the kernel makes
+  with the one inode they share, such as eventfds and epolls. The
   locks are the guest's own: a program on the host does not see them, nor
   they its. `/proc/locks` lists the record locks, the `flock` locks and the
   leases as `locks_show` prints them: those of each CPU in turn (as `getcpu`

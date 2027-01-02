@@ -890,6 +890,52 @@ fn a_bind_mount_of_a_generated_directory_leads_each_name_to_the_kernel() {
     assert_eq!(fs.metadata(b"/tmp/m/x", true).unwrap().mode, 0o040_555);
 }
 
+/// A walk for a file of the kernel's goes from where its path starts, and from
+/// the process's root where a link is absolute, each below what covers it.
+#[test]
+fn a_generated_file_is_found_from_the_start_and_the_root() {
+    let (_, fs) = machine();
+    let dev = GeneratedSource {
+        path: b"/".to_vec(),
+        stat: FileStat {
+            mode: 0o040_755,
+            links: 2,
+            ..FileStat::default()
+        },
+        ..null()
+    };
+    let at = b"/tmp/m";
+    let start = |fs: &NamespacedFs| Route::on(fs.held_mount(at, true).unwrap(), at.to_vec());
+    let (whole, text) = (Route::from_root("/"), Route::from_root(*at));
+    let plain = start(&fs);
+    fs.symlink(b"/null", b"/tmp/m/link").unwrap();
+    fs.bind_generated(dev, at, false).unwrap();
+    let kernels = start(&fs);
+    let to = |root: &Route, path: &Route| {
+        let found = fs.generated_in(root, path, true);
+        found.map(|at| (at.file, at.place))
+    };
+    let null = Some((b"/dev/null".to_vec(), b"/tmp/m/null".to_vec()));
+    let name = |place: &Route| place.join(b"null");
+    assert_eq!(to(&whole, &name(&text)), null);
+    assert_eq!(to(&whole, &name(&kernels)), null);
+    assert_eq!(to(&whole, &name(&plain)), None);
+    // An absolute link on the covered mount, by a root of each of the three.
+    let link = plain.join(b"link");
+    assert_eq!(to(&text, &link), null);
+    assert_eq!(to(&kernels, &link), null);
+    assert_eq!(to(&plain, &link), None);
+
+    fs.mount(at, tmpfs(0)).unwrap();
+    assert_eq!(to(&whole, &name(&text)), None);
+    assert_eq!(to(&whole, &name(&kernels)), null);
+    assert_eq!(to(&text, &link), None);
+    assert_eq!(to(&kernels, &link), null);
+    // By its text once the mount is not here.
+    while fs.umount(fs.target(at).unwrap().id, false).is_ok() {}
+    assert_eq!(to(&whole, &name(&kernels)), None);
+}
+
 #[test]
 fn a_bind_mount_of_a_generated_file_keeps_its_locks_in_a_locked_copy() {
     let (lower, fs) = machine();

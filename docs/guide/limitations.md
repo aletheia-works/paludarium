@@ -61,9 +61,13 @@ still follow 7.0 and are moving to master
   sees only those made through the mount it left. A `..` in the target of
   a symbolic link that a call follows as its last name goes up, where
   Linux refuses it.
-- **The link of a removed working directory**: a `/proc/<pid>/cwd` link of a
-  working directory that was removed leads to what has its name by now,
-  where on Linux it leads to the removed directory itself.
+- **A removed working directory itself**: from a working directory that was
+  removed, `.` and an empty path with `AT_EMPTY_PATH` are `ENOENT`, where
+  Linux still has the directory, with no name in it. A path that begins with
+  `..` and the `/proc/<pid>/cwd` link go by the path it had: to what has that
+  path by now, or to `ENOENT`, where Linux's `..` goes up from it and its link
+  leads to the removed directory itself. Only a removal by a process of the
+  emulator is seen, not one by another program of the host.
 - **A file opened from a working directory out of its mount's root**: a
   file opened by a walk from a working directory that a rename moved out of
   the root of the mount it was entered through is named `/`, as on Linux,
@@ -133,7 +137,10 @@ still follow 7.0 and are moving to master
   shows the same pages.
   `THPeligible` is always 0 and there is no `ProtectionKey`, as there are
   no huge pages and the CPU has no protection keys. A page of a host file
-  that `write` filled is clean (see "Pages `write` filled" below).
+  that `write` filled is clean (see "Pages `write` filled" below). A page that
+  `FALLOC_FL_PUNCH_HOLE` or `MADV_REMOVE` took out of a file is still counted,
+  as the zeros it reads as, where Linux takes its entries away until it is
+  touched again.
 - **Huge pages**: the pool of hugetlbfs is empty and cannot be filled. There
   is no `/proc/sys/vm/nr_hugepages` (so no write to it), no
   `/sys/kernel/mm/hugepages`, and `hugetlbfs` cannot be mounted (`ENODEV`),
@@ -157,6 +164,9 @@ still follow 7.0 and are moving to master
   zero page (`Rss` 0), named `/dev/zero`. The differential tests compare
   only what both have, that it can never become writable; unit tests cover
   the rest.
+- **A private mapping of `/dev/zero` in an `mremap` of several mappings**: it
+  moves with the others, where Linux refuses it (`EFAULT`), as it does any
+  mapping whose file places its own (`vma_multi_allowed`).
 - **A private mapping of `/dev/zero` whose file is closed**: the mapping
   does not keep the file, so the credentials that opened it, and their
   keyrings in `/proc/keys`, go at the close, as in Linux 7.4. Linux 7.0, on
@@ -324,8 +334,8 @@ still follow 7.0 and are moving to master
   and IP's `OutNoRoutes` count, and the rest are 0: IP's packets; ICMP's
   `OutErrors` and `InCsumErrors`, as no message here fails to go or is
   corrupted; TCP's `InCsumErrors`, as no segment is corrupted; and UDP's
-  `SndbufErrors`, `InCsumErrors` and `MemErrors`, as a send here never runs
-  out of buffer and no datagram is corrupted or runs out of memory.
+  `InCsumErrors` and `MemErrors`, as no datagram is corrupted or runs out of
+  memory.
   `OutNoRoutes` leaves out a listener's answer to a SYN that finds no route
   back (`inet_csk_route_req`) and an ICMPv6 error that finds none
   (`icmpv6_xrlim_allow`), as here an answer that goes nowhere looks up no
@@ -669,18 +679,9 @@ still follow 7.0 and are moving to master
   - `execve` and `execveat` by a path that goes up out of `/proc`
     (`/proc/../tmp/name`), or by a relative one with a `..` after a link there
     (`proc/self/cwd/../name`);
-  - most calls by a path with a dot before a link of `/proc`
-    (`/proc/./self/fd/3/name`);
-  - `chdir` and `open` past a link of a `/proc` mounted at another place
-    (`/tmp/proc/self/fd/3/name`), where `rename` may be `EXDEV` too, and most
-    calls past one of the `/proc` in a process's own root;
-  - calls by a symbolic link whose text has a `..` after such a link there
-    (`/tmp/proc/self/cwd/../name`), and those of mounts and of BPF's pinned
-    objects by such a path itself.
-- **Opens by a symbolic link into a `/proc` mounted at another place**: a slash
-  after the link's text asks for no directory (a link to `/tmp/proc/version/` opens
-  the file), and with `O_CREAT` the open may tell what is wrong past the link
-  where Linux gives `EEXIST` or `EISDIR` (in progress).
+  - calls by a symbolic link whose text has a `..` after a link of a `/proc`
+    mounted at another place (`/tmp/proc/self/cwd/../name`), and those of mounts
+    and of BPF's pinned objects by such a path itself.
 - **How many links a path through `/proc` may have**: Linux follows 40 in all,
   symbolic links and those of `/proc` (`self`, `cwd`, `fd/3`, `exe`) alike, and
   gives `ELOOP` at the next. Here some of those of `/proc` are not counted, and by
@@ -1686,7 +1687,7 @@ still follow 7.0 and are moving to master
   no time slice extension: `RSEQ_FLAG_SLICE_EXT_DEFAULT_ON` gives `EINVAL`
   and `rseq_slice_yield` gives `ENOSYS`, as on a Linux built without it.
 - **Protection keys**: the virtual CPU has none (`CPUID` reports no PKU), so
-  `pkey_alloc` gives `ENOSPC` as Linux does on such a CPU, and programs carry
+  `pkey_alloc` gives `EINVAL` as Linux does on such a CPU, and programs carry
   on without them. `RDPKRU` and `WRPKRU` stop a program with `SIGILL`, as on
   such a CPU.
 - **Segment registers, in part**: `lfs`, `lgs` and `lss`, `lar`, `lsl`,
@@ -1695,13 +1696,8 @@ still follow 7.0 and are moving to master
   segment (`__USER32_CS`, or any code segment `modify_ldt` writes, which
   Linux never makes 64-bit) is `SIGILL` at the transfer, where Linux runs
   32-bit code there, and an `rt_sigreturn` frame whose `cs` is one is a bad
-  frame. So is a frame whose
-  instruction pointer is no canonical address or in the `vsyscall` page,
-  which Linux restores: for an instruction pointer that is no canonical
-  address it takes the signals that wait and lets the return itself fault.
-  What a return to the `vsyscall` page does on Linux was not measured.
-  A frame whose instruction pointer is in the kernel's half is restored, but
-  not where its floating-point state cannot be read, or its `cs` or an `ss`
+  frame. A frame whose
+  instruction pointer is above user space is restored, but not where its floating-point state cannot be read, or its `cs` or an `ss`
   that it says to restore strictly does not load: none of its registers is
   restored then, which was not compared with Linux. Where a `SIGSEGV` waits for the thread already as a frame
   cannot be restored, the process ends at once; on Linux the one that waits
@@ -1716,9 +1712,10 @@ still follow 7.0 and are moving to master
   the stack pointer first, and then fault with the stack pointer where it
   was (Linux 7.4 on a Xeon 6975P-C, on an EPYC 9V45 and on an EPYC 7763).
   A relative `jmp`, `call` or conditional jump whose target is not
-  canonical, and running on past the last canonical address, still give
-  the `SIGSEGV` of a page that is not mapped, at the target; Linux was not
-  measured for these, nor for `iret` and `sysret` to such an address. Of
+  canonical gives its `SIGSEGV` at the target, where Linux gives it at the
+  jump (Linux 6.18 on an Intel Xeon), and running on past the last canonical
+  address at the one after it; Linux was not measured for that, nor for
+  `iret` to such an address. Of
   the instructions that read or write at an address that is not canonical,
   Linux was measured for the general-purpose ones, the string instructions,
   `movaps`, `movups` and `fld`; the others follow the same rule unmeasured.
@@ -2747,9 +2744,10 @@ still follow 7.0 and are moving to master
   new namespace, where Linux goes on in the mounts of the old one; so `mount`
   changes the new namespace's mount there, where Linux gives `EINVAL`. This is
   being implemented.
-  A name opened from a descriptor of a bind mount of `/proc` that goes on past a
-  link of a process's directory (`self/root/etc/passwd`) gives `ENOENT`, where
-  Linux opens the file it leads to. This is being implemented.
+  A name from a descriptor of a bind mount of `/proc` that is unmounted gives
+  `ENOENT` when it goes on past a link of a process's directory
+  (`self/root/etc/passwd`), where Linux finds the file it leads to. This is being
+  implemented.
   Where one `--mount` lies inside another, its place shows the outer one's own
   directory after `pivot_root` to another root and back, and in the namespace
   `open_tree` makes with `OPEN_TREE_NAMESPACE | AT_RECURSIVE`, where Linux shows
@@ -3189,10 +3187,6 @@ still follow 7.0 and are moving to master
   segment the guest read came. On a Linux host and in WebAssembly, this is
   being implemented too; macOS and Windows hosts have an entry of their
   own below.
-- **`POLLRDNORM` and `POLLWRNORM` of pipes and sockets**: `poll` and
-  epoll give `POLLIN` and `POLLOUT` alone for a pipe, an `AF_UNIX`, a
-  TCP or a UDP socket, where Linux sets `POLLRDNORM` and `POLLWRNORM` beside
-  them, so a wait for one of those alone is not told.
 - **The place of a host connection's bytes on an epoll's ready list**: bytes
   are placed at the time they came, as on Linux, but the emulator can take
   them in later, as when the socket's buffer was full. If the guest shut the
@@ -3244,9 +3238,7 @@ still follow 7.0 and are moving to master
   `IN_ACCESS` for the access time alone).
 - **`sendfile`, `splice` and `mmap` of the kernel's own files, in part**: being
   implemented. From `/proc/<pid>/stat`, `comm` and the files of
-  `/proc/<pid>/net` they move bytes, where Linux gives `EINVAL`; `sendfile`
-  from `/dev/zero` or `/dev/full` is `EINVAL`, where Linux sends zeros; and
-  a `splice` from `/dev/null` gives 0, where Linux gives `EINVAL`. An `mmap` of
+  `/proc/<pid>/net` they move bytes, where Linux gives `EINVAL`. An `mmap` of
   `/proc/loadavg` or `/proc/<pid>/net/dev` is `ENODEV`, where Linux gives `EIO`.
 - **`sendfile` from the end of a file that grows while the call waits for a
   pipe**: a `sendfile` that starts at or past the end of its file and waits for

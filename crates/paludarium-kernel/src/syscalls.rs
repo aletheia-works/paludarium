@@ -2346,6 +2346,7 @@ fn write_stdio(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 
 const POLLIN: u16 = 0x1;
 const POLLOUT: u16 = 0x4;
+const POLLERR: u16 = 0x08;
 const POLLHUP: u16 = 0x10;
 const POLLNVAL: u16 = 0x20;
 const POLLPRI: u16 = 0x2;
@@ -3059,28 +3060,19 @@ fn select(
 /// Asking for POLLOUT of a full datagram socket notes it (`polled_full`).
 /// It polls the file ([`crate::events::poll_file`]).
 fn revents(c: &Context<'_>, fd: i32, events: u16) -> u16 {
+    const WRITES: u16 = crate::events::ROOM_BAND as u16;
     match fd {
         fd if fd < 0 => 0,
-        // The host's standard input is readable with bytes to read, and at
-        // its end readable and hung up, as a pipe or terminal whose other
-        // side is gone; where the host cannot tell, always readable. Its
-        // output streams always take a write.
-        0 if c.files.uses_original_stdio(0) => match c.host.stdin_state() {
-            Some(paludarium_host::StdinState::Waiting) => 0,
-            Some(paludarium_host::StdinState::Ended) => (events & POLLIN) | POLLHUP,
-            _ => events & POLLIN,
-        },
-        1 | 2 if c.files.uses_original_stdio(fd as u64) => events & POLLOUT,
         _ => match c.files.descriptor(fd as u64) {
             // `poll` and `select` take it as Linux's `fdget` does, which
             // refuses it, though `select` finds it open.
             Ok(d) if d.file.flags() & O_PATH != 0 => POLLNVAL,
             Ok(d) => match crate::events::poll_file(&*d.file) {
                 Ok((mask, _, _)) => {
-                    if events & POLLOUT != 0 && mask as u16 & POLLOUT == 0 {
+                    if events & WRITES != 0 && mask as u16 & POLLOUT == 0 {
                         crate::sockets::polled_full(&d.file);
                     }
-                    (mask as u16) & (events | 0x18)
+                    (mask as u16) & (events | POLLERR | POLLHUP)
                 }
                 // A file with no poll.
                 Err(_) => crate::events::DEFAULT_POLLMASK as u16 & events,
@@ -3177,7 +3169,8 @@ fn new_lock(c: &Context<'_>, flags: u64, len: u64) -> Result<Option<paludarium_m
 
 fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let (addr, len, prot, flags, fd, offset) = (a[0], a[1], a[2], a[3], a[4] as i32, a[5]);
-    let Some(prot) = Prot::from_bits(prot) else {
+    // What else it holds is not looked at (`calc_vm_prot_bits`).
+    let Some(prot) = Prot::from_bits(prot & 7) else {
         return err(Errno::EINVAL);
     };
     if offset & 4095 != 0 {
@@ -3244,7 +3237,8 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     } else {
         &[MAP_SHARED, MAP_PRIVATE, MAP_DROPPABLE]
     };
-    if len == 0 || ((huge.is_none() || huge_file) && !kinds.contains(&(flags & MAP_TYPE))) {
+    let unknown_kind = (huge.is_none() || huge_file) && !kinds.contains(&(flags & MAP_TYPE));
+    if len == 0 || huge_file && unknown_kind {
         return err(Errno::EINVAL);
     }
     // `do_mmap` makes no mapping in a space of more VMAs than
@@ -3397,6 +3391,18 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         Ok(lock) => lock,
         Err(e) => return err(e),
     };
+    // None of the types, which `do_mmap` finds once it has looked whether the
+    // file's mapping ends within the largest file.
+    if unknown_kind {
+        let ends = match &descriptor {
+            Some(d) => check_mappable(d.file.as_ref(), prot, flags, offset, len, noexec),
+            None => Ok(()),
+        };
+        return err(match ends {
+            Err(Errno::EOVERFLOW) => Errno::EOVERFLOW,
+            _ => Errno::EINVAL,
+        });
+    }
     // The file as it was opened: /dev/zero, which maps anonymous memory,
     // has its checks too.
     if let Some(d) = &descriptor
@@ -3622,6 +3628,7 @@ fn sys_remap_file_pages(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     } else {
         Err(Errno::EOVERFLOW)
     };
+    crate::shared_memory::reaches(c, start, offset.ok(), size);
     match c.mem.remap_shared_pages(GuestAddr(start), size, offset) {
         Ok(()) => {
             // A new VMA has no memory policy.
@@ -4756,32 +4763,27 @@ fn mprotect_with_key(c: &mut Context<'_>, a: [u64; 6], allocated: bool) -> Outco
     } else {
         paludarium_mmu::Overcommit::Always
     };
-    match c
+    let result = c
         .mem
-        .protect_charged(GuestAddr(start), end - start, prot, charge)
-    {
-        Ok(()) => {
-            crate::perf::reprotected(c, start, end, before);
-            if prot.contains(Prot::WRITE) {
-                for (from, to) in copied {
-                    write_range_in(c.mem, from, to);
-                }
-            }
-            ok(0)
+        .protect_charged(GuestAddr(start), end - start, prot, charge);
+    // Those before a hole, or before one that refuses, have changed too.
+    crate::perf::reprotected(c, start, end, before);
+    if prot.contains(Prot::WRITE) {
+        for (from, to) in copied {
+            write_range_in(c.mem, from, to);
         }
+    }
+    match result {
+        Ok(()) => ok(0),
         Err(e) => err(e),
     }
 }
 
-/// `pkey_alloc(flags, access_rights)`: `EINVAL` for a flag (none exists) or
-/// rights other than `PKEY_DISABLE_ACCESS` and `PKEY_DISABLE_WRITE`, else
-/// `ENOSPC`, as Linux on a CPU without protection keys has none to give.
-fn sys_pkey_alloc(_: &mut Context<'_>, a: [u64; 6]) -> Outcome {
-    const PKEY_ACCESS_MASK: u64 = 1 | 2;
-    if a[0] != 0 || a[1] & !PKEY_ACCESS_MASK != 0 {
-        return err(Errno::EINVAL);
-    }
-    err(Errno::ENOSPC)
+/// `pkey_alloc(flags, access_rights)`: `EINVAL` whatever its arguments, as
+/// Linux on a CPU without protection keys, which has a key to give but no
+/// register for its rights (`arch_set_user_pkey_access`).
+fn sys_pkey_alloc(_: &mut Context<'_>, _: [u64; 6]) -> Outcome {
+    err(Errno::EINVAL)
 }
 
 /// `pkey_free(pkey)`: `EINVAL`, as no key is allocated (see
@@ -4965,12 +4967,29 @@ fn sys_mremap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         (limit, false) => limit,
     };
     let events = RemapEvents::new(c, addr, align(old_len), align(new_len), &how);
-    match c
-        .mem
-        .remap_locking(GuestAddr(addr), old_len, new_len, how, lock_limit)
-    {
+    // Shared memory of no file grows over no more of it: its file keeps the
+    // size it was made with.
+    if grows > 0 {
+        crate::shared_memory::reaches(c, addr, None, align(new_len));
+    }
+    let mut moves = Vec::new();
+    let result = c.mem.remap_locking(
+        GuestAddr(addr),
+        old_len,
+        new_len,
+        how,
+        lock_limit,
+        &mut moves,
+    );
+    // Several VMAs, each with its policy, and those before one that failed.
+    for &(from, to, len) in &moves {
+        c.group.numa().moved(from, len, to, len, keep_old);
+    }
+    match result {
         Ok(at) => {
-            c.group.numa().moved(addr, old_len, at.0, new_len, keep_old);
+            if moves.is_empty() {
+                c.group.numa().moved(addr, old_len, at.0, new_len, keep_old);
+            }
             events.deliver(c, addr, at.0, keep_old);
             // A locked VMA that grew has the new part brought in
             // (`populate_expand`, `mm_populate`).
@@ -5006,7 +5025,18 @@ impl RemapEvents {
         let (mut early, mut left, mut late) =
             (Events::default(), Events::default(), Events::default());
         let fixed = how.fixed && how.may_move;
-        if fixed {
+        // Several VMAs that move leave what is between their new places.
+        let pieces = c.mem.remap_pieces(GuestAddr(addr), old_len, new_len, how);
+        for &(from, len) in &pieces {
+            if let Some(to) = how.new_addr.0.checked_add(from - addr)
+                && let Some(end) = to.checked_add(len)
+            {
+                unmap(&view, to, end, &mut early);
+            }
+        }
+        if !pieces.is_empty() {
+            // None of them is one of a `userfaultfd`.
+        } else if fixed {
             if let Some(end) = how.new_addr.0.checked_add(new_len) {
                 unmap(&view, how.new_addr.0, end, &mut early);
             }
@@ -5131,6 +5161,11 @@ fn sys_mseal(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 /// `munmap(addr, len)`; the `userfaultfd`s that registered some of the
 /// range are told once it is unmapped (`UFFD_EVENT_UNMAP`).
 fn sys_munmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
+    // A range that reaches past user space (`do_vmi_munmap`).
+    const TASK_SIZE: u64 = 0x7fff_ffff_f000;
+    if TASK_SIZE.checked_sub(a[0]).is_none_or(|room| a[1] > room) {
+        return err(Errno::EINVAL);
+    }
     let mut events = crate::userfaultfd::Events::default();
     if let Some(end) = a[0].checked_add(a[1].wrapping_add(4095) & !4095) {
         crate::userfaultfd::unmap(&c.mem.view(), a[0], end, &mut events);
@@ -5922,7 +5957,8 @@ fn affinity_target(
 /// mask, a whole number of 64-bit words.
 fn sys_sched_getaffinity(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let (pid, len) = (a[0] as u32 as i32, a[1] as u32);
-    if (len as usize) * 8 < crate::cpus::possible(c.host) || len % 8 != 0 {
+    // The bits of it are an `unsigned int`, as the length is.
+    if (len.wrapping_mul(8) as usize) < crate::cpus::possible(c.host) || len % 8 != 0 {
         return err(Errno::EINVAL);
     }
     let (tid, other) = match affinity_target(c, pid) {
@@ -5963,15 +5999,23 @@ fn sys_sched_setaffinity(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let words = bytes.as_chunks::<8>().0.iter();
     let mut mask = Set::of(words.map(|word| u64::from_le_bytes(*word)).collect());
     mask.keep(&Set::first(possible(c.host)));
-    // The mask is read first (EFAULT), then the thread found (ESRCH), and
-    // only then is an empty mask refused (EINVAL), as in Linux.
+    // The mask is read first (EFAULT), then the thread found (ESRCH) and the
+    // caller let change it (EPERM), and only then is an empty mask refused
+    // (EINVAL), as in Linux.
     let (tid, other) = match affinity_target(c, pid) {
         Ok(target) => target,
         Err(e) => return err(e),
     };
+    let group = other.as_deref().unwrap_or(c.group);
+    if (tid, &raw const *group) != (c.tid, &raw const *c.group) {
+        let pid = if other.is_some() { tid } else { c.process.pid };
+        let found = group.task_ids(pid, tid);
+        if !c.process.credentials.task_ids().may_set_priority(&found) {
+            return err(Errno::EPERM);
+        }
+    }
     // dl_task_check_affinity: a deadline thread keeps every CPU (EBUSY),
     // unless `kernel.sched_rt_runtime_us` is -1.
-    let group = other.as_deref().unwrap_or(c.group);
     let online = online(c.host);
     if group.sched(tid).deadline_policy()
         && !online.within(&mask)

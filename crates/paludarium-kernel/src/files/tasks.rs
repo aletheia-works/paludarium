@@ -596,25 +596,17 @@ pub(super) fn ends_as_its_file(c: &Context<'_>, d: &super::Descriptor) {
     let Some((memory, _)) = memfd.and_then(crate::memfd::Memfd::memory) else {
         return;
     };
-    let gave = crate::shared_memory::end(&memory).is_some_and(|end| memory.end_at(end));
-    if gave {
-        for view in c
-            .processes
-            .pids()
-            .into_iter()
-            .filter_map(|pid| c.processes.view(pid))
-        {
-            view.group.memory_barrier();
-        }
-    }
+    crate::shared_memory::ends(c, &memory);
 }
 /// The link's `stat` in `map_files`: 0400, with 0200 when its file is open
 /// for writing, as Linux's `proc_map_files_instantiate` gives it from the
 /// file's `f_mode`, and of size 64. Shared anonymous memory's file is open
 /// for both; another mapping not of an ordinary file, as a `shmat`'s, is
 /// taken as its `VM_MAYWRITE` tells, which a shared mapping has only when it
-/// is.
+/// is. A private one, as the program's own of the file `execve` opened to
+/// read, tells nothing by it and is taken as open to read.
 fn mapped_link_stat(task: &Task, vma: &paludarium_mmu::Vma) -> FileStat {
+    const WRITTEN: u64 = paludarium_mmu::vm::MAYSHARE | paludarium_mmu::vm::MAYWRITE;
     let shared_memory = |d: &super::Descriptor| {
         let any = d.file.as_any();
         any.and_then(|v| v.downcast_ref::<crate::memfd::Memfd>())
@@ -623,14 +615,14 @@ fn mapped_link_stat(task: &Task, vma: &paludarium_mmu::Vma) -> FileStat {
     let writes = match mapped_open_file(task, vma).filter(|d| !shared_memory(d)) {
         Some(d) => d.file.flags() & 3 != 0,
         None => {
-            vma.file.as_ref().is_some_and(|file| !file.source)
-                || vma.flags & paludarium_mmu::vm::MAYWRITE != 0
+            vma.file.as_ref().is_some_and(|file| !file.source) || vma.flags & WRITTEN == WRITTEN
         }
     };
     FileStat {
         mode: 0o120_400 | if writes { 0o200 } else { 0 },
         links: 1,
         size: 64,
+        blocks: Some(0),
         ..FileStat::default()
     }
 }
@@ -2390,6 +2382,11 @@ pub(super) fn left(task: &Task, entry: TaskEntry) -> bool {
         _ => false,
     }
 }
+/// Whether the task's working directory, for `cwd`, was removed, which
+/// `readlink` marks.
+pub(super) fn removed(task: &Task, entry: TaskEntry) -> bool {
+    entry == TaskEntry::Cwd && task.public.files.cwd_removed()
+}
 /// The namespace a link of the task's `ns` names; none once it has ended,
 /// as Linux's task then has no `nsproxy`. `pid_for_children` names a PID
 /// namespace with no init yet too (since Linux's a3bdc23ba8ea; 7.0 gives
@@ -2602,7 +2599,8 @@ pub(super) fn stat(
             check(c, task, entry)?;
             let vma = mapped_file(task, start, end).ok_or(Errno::ENOENT)?;
             if !follow {
-                return Ok((mapped_link_stat(task, &vma), device(c, path), BLOCK_SIZE));
+                let stat = mapped_link_stat(task, &vma);
+                return Ok((stat, device(c, path), SMALL_BLOCK_SIZE));
             }
             may_follow_mapped(c)?;
             let d = mapped_open_file(task, &vma).ok_or(Errno::ENOENT)?;

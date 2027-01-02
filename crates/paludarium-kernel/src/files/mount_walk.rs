@@ -203,7 +203,8 @@ fn from_root(root: &[u8], path: Vec<u8>) -> Option<Vec<u8>> {
 }
 /// The file of the kernel's at the resolved `path`.
 fn made_at(fs: &NamespacedFs, root: &[u8], path: &[u8]) -> Option<Made> {
-    super::generated_mount_at(fs, root, path).and_then(Made::at)
+    let (root, path) = (Route::from_root(root), Route::from_root(path));
+    super::generated_mount_at(fs, &root, &path).and_then(Made::at)
 }
 /// The names of `path`, the last one first.
 fn names(path: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
@@ -398,7 +399,11 @@ impl Walk<'_, '_> {
     /// other files than the kernel's covers what the kernel makes.
     fn enter(&mut self, name: &[u8]) {
         let path = super::child_of(&self.path, name);
-        let at = self.fs.generated_mount_in(&self.root(), &path, false);
+        let at = self.fs.generated_mount_in(
+            &Route::from_root(self.root()),
+            &Route::from_root(&path[..]),
+            false,
+        );
         self.made = match at {
             Some(at) => Made::at(at),
             None if self.fs().metadata(&path, false).is_ok() => None,

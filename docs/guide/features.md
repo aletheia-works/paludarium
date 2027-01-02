@@ -6538,6 +6538,11 @@ kernel.
   rename brings it back under that root, and is found where another mount
   shows it; `..` from it, or from a directory below it, is `ENOENT` but at
   the process's root, where it stays, as Linux's `path_connected` refuses.
+  `smaps` counts a page of shared memory (of no file, a tmpfs file, a memfd
+  or System V shared memory) as dirty once a store or a `write` wrote it or
+  `fallocate` allocated it, whichever mapping shows it and whatever `msync`
+  did since, as nothing writes shmem's pages back; one that only a read brought
+  in is clean.
   `smaps_rollup` is what `smaps` counts of every VMA summed under one line,
   from the first VMA's start to the last one's end with no flags, file or
   name but `[rollup]`, as Linux's `show_smaps_rollup` makes it: `Pss` is

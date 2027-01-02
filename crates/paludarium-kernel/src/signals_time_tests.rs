@@ -490,12 +490,14 @@ fn clock_nanosleep_on_the_process_cpu_clock() {
         f.host.clock(paludarium_host::ClockId::Monotonic),
         Ok(1_000_000_000)
     );
-    // A relative sleep ends once the time is used, by the tick.
+    // A relative sleep ends once the time is used, by the tick, which is the
+    // host's: 1 ms at 1000 Hz, 4 ms at 250 Hz.
     timespec(&mut f, 0, 2_500_000);
     assert_eq!(f.ret(syscalls::nr::CLOCK_NANOSLEEP, &[2, 0, DATA, 0]), 0);
+    let tick = syscalls::scheduler_slice(&*f.host).tick;
     assert_eq!(
         f.host.clock(paludarium_host::ClockId::Monotonic),
-        Ok(1_003_000_000)
+        Ok(1_000_000_000 + 2_500_000_u64.next_multiple_of(tick))
     );
     // Bad requests.
     timespec(&mut f, -1, 0);

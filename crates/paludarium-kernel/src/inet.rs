@@ -5759,7 +5759,14 @@ impl InetSocket {
         let written = if bytes.is_empty() && !whole {
             Err(Errno::EAGAIN)
         } else {
-            stream.write_ended(bytes)
+            // Before its bytes reach the peer, which would read the urgent
+            // one with them.
+            stream.write_ended(bytes, |n| {
+                if let Some((link, side)) = Self::joined(&s) {
+                    let last = bytes[..n].last().copied().filter(|_| push.urgent);
+                    link.wrote(side, n, last);
+                }
+            })
         };
         // The memory limit has no room for them: none is queued. A failed
         // connection's error, which may be the same, is not that.
@@ -5773,10 +5780,6 @@ impl InetSocket {
         {
             s.counts.written += n as u64;
             s.counts.wrote = self.now();
-        }
-        if let (Ok(n), Some((link, side))) = (&written, Self::joined(&s)) {
-            let last = bytes[..*n].last().copied().filter(|_| push.urgent);
-            link.wrote(side, *n, last);
         }
         written
             .map(|n| (n, end))

@@ -2258,6 +2258,8 @@ mod linux {
         processes_unnamed_names => ("unnamed-names", "unnamed-names", root),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_unshare => ("unshare", "process", root),
+        // Makes a network namespace as root.
+        processes_urgent_byte_place => ("urgent-byte-place", "urgent-byte-place", root),
         processes_usage => ("usage", "process"),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_user_namespaces => ("user-namespaces", "process", root),

@@ -441,8 +441,8 @@ impl Link {
                     break;
                 }
                 let len = bytes.len();
-                peer.receive_all_late(bytes, now.saturating_sub(at) * 1000);
                 self.delivered(1 - from, len);
+                peer.receive_all_late(bytes, now.saturating_sub(at) * 1000);
             }
             let ended = self.flows().ended(1 - from);
             if let Some(at) = ended
@@ -817,27 +817,18 @@ impl Link {
     fn urgent(&self) -> MutexGuard<'_, [Urgent; 2]> {
         self.urgent.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    /// `side` queued `count` bytes to send, the last of them urgent with
-    /// `MSG_OOB` (`tcp_mark_urg`).
+    /// `side` queued `count` bytes to send, none of which went yet, the last
+    /// of them urgent with `MSG_OOB` (`tcp_mark_urg`).
     pub(crate) fn wrote(&self, side: usize, count: usize, urgent: Option<u8>) {
-        let to = 1 - side;
-        let arrived = {
-            let mut all = self.urgent();
-            let way = &mut all[to];
-            way.written += count as u64;
-            match urgent {
-                Some(byte) if count > 0 => {
-                    way.sending = Some((way.written - 1, byte));
-                    way.arrive()
-                }
-                _ => false,
-            }
-        };
-        if arrived {
-            (self.notify[to])();
+        let mut all = self.urgent();
+        let way = &mut all[1 - side];
+        way.written += count as u64;
+        if let Some(byte) = urgent {
+            way.sending = Some((way.written - 1, byte));
         }
     }
-    /// `count` more bytes reached `to`.
+    /// `count` more bytes reach `to`, which hears of an urgent one among
+    /// them before it has them (`tcp_urg`, then `tcp_data_queue`).
     fn delivered(&self, to: usize, count: usize) {
         let arrived = {
             let mut all = self.urgent();
@@ -1629,7 +1620,44 @@ pub(crate) fn destination(to: SocketAddr) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use paludarium_host::net::Event;
 
+    /// The reader hears where an urgent byte is before it has the bytes: one
+    /// that runs as they come would read it with them.
+    #[test]
+    fn an_urgent_byte_s_place_is_known_as_its_bytes_come() {
+        let host: Arc<dyn paludarium_host::Host> =
+            Arc::new(paludarium_host::testing::RecordingHost::new());
+        let address = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let (client, server) = (Stream::new(address(80)), Stream::new(address(4000)));
+        let (link, told) = (
+            Arc::new(OnceLock::<Arc<Link>>::new()),
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let of = (Arc::clone(&link), Arc::clone(&told));
+        server.set_waker(Arc::new(move |event| {
+            if let (Event::Received | Event::ReceivedAt(_), Some(link)) = (event, of.0.get()) {
+                of.1.lock().unwrap().push(link.urgent_state(1).2);
+            }
+        }));
+        let joined = Link::join(
+            &client,
+            &server,
+            (address(4000), address(80)),
+            (&host, &Arc::default()),
+            [Arc::new(|| {}), Arc::new(|| {})],
+            (65536, None),
+            ([None, None], [None, None]),
+        );
+        let _ = link.set(Arc::clone(&joined));
+        for (bytes, mark) in [(&b"abX"[..], 2), (b"cY", 4)] {
+            let (n, _) = client
+                .write_ended(bytes, |n| joined.wrote(0, n, bytes.last().copied()))
+                .unwrap();
+            assert_eq!(n, bytes.len());
+            assert_eq!(std::mem::take(&mut *told.lock().unwrap()), [Some(mark)]);
+        }
+    }
     fn binding(address: &str, v6: bool) -> Binding {
         Binding {
             address: address.parse().unwrap(),

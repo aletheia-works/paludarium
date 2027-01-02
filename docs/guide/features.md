@@ -10808,6 +10808,17 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     namespace. A UDP socket with `SO_RCVMARK` or `SO_RCVPRIORITY`
     receives them as control messages (`SO_MARK`, `SO_PRIORITY`), after a
     timestamp; TCP and AF_UNIX keep both options and give nothing.
+    A datagram's `IP_PKTINFO`, or an IPv6 socket's `IPV6_PKTINFO` to an
+    IPv4 address, names the source it goes from (`ipi_spec_dst`), in place
+    of the address the socket is bound to, and where not 0 the device it
+    goes out through (`ipi_ifindex`), in place of the socket's: a source of
+    `0.0.0.0` is the route's, one the namespace does not have is
+    `ENETUNREACH`, a group's or the limited broadcast address `EINVAL`, and
+    a device there is not `ENODEV`. `IPV6_PKTINFO` does so to an IPv6
+    address, where a source of `::` leaves the socket's: `EINVAL` are a
+    source the namespace does not have, a link-local one that is not the
+    device's, and a device other than the one the address's scope or the
+    socket names.
     `IPV6_V6ONLY` of a null pointer is 0. A level the socket does not have
     reads as `EOPNOTSUPP` on an IPv4 socket and as `ENOPROTOOPT` on an IPv6
     one.

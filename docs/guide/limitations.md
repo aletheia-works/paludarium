@@ -3017,8 +3017,8 @@ still follow 7.0 and are moving to master
   route an IPv4 group or 255.255.255.255 is `EACCES`, not `ENETUNREACH`, and
   a subnet's broadcast address `ENETUNREACH`, not `EINVAL`. A
   datagram's `sendmsg` checks the other control messages Linux takes but
-  does nothing more with them: `IP_PKTINFO`, `IP_RETOPTS`, `IP_PROTOCOL`,
-  `IPV6_PKTINFO`, `IPV6_FLOWINFO` and the extension headers
+  does nothing more with them: `IP_RETOPTS`, `IP_PROTOCOL`,
+  `IPV6_FLOWINFO` and the extension headers
   (their lengths only). A TCP connection the host carries reads, for an
   `IPV6_UNICAST_HOPS` of -1, the hop limit of the route its segments take
   now, where Linux reads the route it kept. No security module is modelled, so `SO_PASSSEC`

@@ -804,7 +804,7 @@ impl Network {
         if let (Some(IpAddr::V4(src)), IpAddr::V4(ip)) = (from.map(plain), to.ip())
             && !src.is_unspecified()
             && (ip.is_multicast() || ip.is_broadcast())
-            && let Some(index) = self.addresses_at(now).device_of4(src)
+            && let Some(index) = self.device_with4(src, now)
             && (index != crate::netdev::LOOPBACK_INDEX || self.is_up())
         {
             let cast = if ip.is_broadcast() {
@@ -1508,23 +1508,42 @@ impl Network {
         (addresses.takes6(from) && addresses.nd_target(own, hop)).then_some((back, own))
     }
     /// The address that answers an IPv4 datagram from `from` to `to` which
-    /// came in here, `IP_PKTINFO`'s `ipi_spec_dst`: `to` itself when it is
-    /// one of the namespace's own addresses, else, for a broadcast or a
-    /// group, the source of the route back to `from`; 0.0.0.0 for none.
-    fn answering(&self, from: Ipv4Addr, to: Ipv4Addr, now: Option<u64>) -> Ipv4Addr {
+    /// came in here on the device `iif`, `IP_PKTINFO`'s `ipi_spec_dst`
+    /// (`fib_compute_spec_dst`): `to` itself when it is one of the
+    /// namespace's own addresses, or the loopback took it as one (`own`),
+    /// else, for a broadcast or a group, the source of the route back to
+    /// `from`, or where none goes, or from an address of 0.0.0.0/8, the
+    /// device's address; 0.0.0.0 for none.
+    fn answering(
+        &self,
+        from: Ipv4Addr,
+        to: Ipv4Addr,
+        (iif, own): (u32, bool),
+        now: Option<u64>,
+    ) -> Ipv4Addr {
         let addresses = self.addresses_at(now);
-        let local = addresses
-            .lookup4(to)
-            .is_ok_and(|route| route.kind == crate::interface::Kind::Local);
-        if local {
+        let local = || {
+            addresses
+                .lookup4(to)
+                .is_ok_and(|route| route.kind == crate::interface::Kind::Local)
+        };
+        if own || local() {
             return to;
         }
         let order = self.devices().order();
-        addresses
-            .lookup4(from)
-            .ok()
-            .and_then(|route| addresses.source4(&route, from, &order))
-            .unwrap_or(Ipv4Addr::UNSPECIFIED)
+        let zero = from.octets()[0] == 0;
+        match addresses.lookup4(from) {
+            Ok(route) if !zero => addresses.source4(&route, from, &order),
+            _ => {
+                let scope = if zero {
+                    crate::interface::SCOPE_LINK
+                } else {
+                    crate::interface::SCOPE_UNIVERSE
+                };
+                addresses.select4(iif.cast_signed(), Some(from), scope, &order)
+            }
+        }
+        .unwrap_or(Ipv4Addr::UNSPECIFIED)
     }
     /// Whether the route to `ip` is that of an anycast address of the
     /// namespace's (`RTN_ANYCAST`), not one of its own.
@@ -1987,7 +2006,11 @@ impl Network {
             (IpAddr::V4(src), IpAddr::V4(group)) if group.is_multicast() => {
                 self.in_group4(index, src, group)
             }
-            (IpAddr::V6(src), IpAddr::V6(group)) => self.in_group6(index, src, group),
+            // `ip6_rcv_core`: `::1` comes in on the loopback alone.
+            (IpAddr::V6(src), IpAddr::V6(group)) => {
+                let strays = src.is_loopback() && index != crate::netdev::LOOPBACK_INDEX;
+                !strays && self.in_group6(index, src, group)
+            }
             _ => true,
         };
         if loops && joined {
@@ -4950,8 +4973,9 @@ impl InetSocket {
     }
     /// ICMP's destination unreachable error `which` for the datagram of
     /// `bytes` this socket sent to `to`, which comes back in on `device`
-    /// (`__udp4_lib_err`, `__udp6_lib_err`). A socket connected elsewhere
-    /// is not the one it finds. One that asked for the errors of the
+    /// (`__udp4_lib_err`, `__udp6_lib_err`). A socket connected elsewhere,
+    /// or bound to another address than the datagram named as its source, is
+    /// not the one it finds. One that asked for the errors of the
     /// packet's family (`IP_RECVERR`, `IPV6_RECVERR`) queues it, with as
     /// much of the payload as the error holds, and takes it as its pending
     /// error; else only a socket connected there takes it, and only the
@@ -4966,7 +4990,8 @@ impl InetSocket {
         let options = *self.options();
         let mut s = self.lock();
         let to_peer = s.peer == Some(to);
-        if s.peer.is_some() && !to_peer {
+        let own = s.source().map(plain).filter(|ip| !ip.is_unspecified());
+        if s.peer.is_some() && !to_peer || own.is_some_and(|ip| ip != packet.to) {
             self.network.mib.icmp_unheard(plain(to.ip()).is_ipv6(), 1);
             return;
         }
@@ -6326,7 +6351,7 @@ impl InetSocket {
         match route {
             Dest::Here(to) => {
                 let from =
-                    self.datagram_source(s, (to, oif, options.route_scope(false)), options)?;
+                    self.datagram_source(s, (to, oif, options.route_scope(false)), options, None)?;
                 let name = name(from);
                 self.ports().connect(&self.this, name, Some(to));
                 s.bound = Some(name);
@@ -6339,7 +6364,7 @@ impl InetSocket {
             // `__mkroute_output` takes from no loopback address (`EINVAL`).
             Dest::Veth(..) | Dest::Rejected => {
                 let from =
-                    self.datagram_source(s, (to, oif, options.route_scope(false)), options)?;
+                    self.datagram_source(s, (to, oif, options.route_scope(false)), options, None)?;
                 if to.is_ipv6() && from.ip().is_unspecified() {
                     return Err(EADDRNOTAVAIL);
                 }
@@ -6436,6 +6461,65 @@ impl InetSocket {
         }
         Ok(())
     }
+    /// The checks `ip6_datagram_send_ctl` makes of an `IPV6_PKTINFO` of the
+    /// source `ip` (`::` for the socket's) and `device` in a send `to` an
+    /// IPv6 address, and the device it goes out through, 0 for none yet:
+    /// `EINVAL` for another one than the address's or the socket's own, or
+    /// for a link-local source and no device, `ENODEV` for a device there is
+    /// not, and `EINVAL` for a source the namespace does not have, or one of
+    /// link scope that the device does not, unless the socket may bind any.
+    /// One before it may have named the device `by`; of what waited and
+    /// `pushes` only the device is told.
+    fn named_source6(
+        &self,
+        ip: Ipv6Addr,
+        device: i32,
+        (to, by, pushes): (SocketAddr, u32, bool),
+        options: &Options,
+    ) -> Result<u32, Errno> {
+        let own = match to {
+            _ if by != 0 => by,
+            SocketAddr::V6(to) if to.scope_id() != 0 && needs_scope_id(*to.ip()) => to.scope_id(),
+            _ if options.device != 0 => options.device,
+            _ => options.pktinfo_device,
+        };
+        let device = device.cast_unsigned();
+        if device != 0 && own != 0 && device != own {
+            return Err(Errno::EINVAL);
+        }
+        let by = if device != 0 { device } else { own };
+        if pushes {
+            return Ok(by);
+        }
+        if by != 0 && !self.network.has_device(by) {
+            return Err(ENODEV);
+        }
+        if by == 0 && ip.segments()[0] & 0xffc0 == 0xfe80 {
+            return Err(Errno::EINVAL);
+        }
+        let now = self.now();
+        let here = ip.is_unspecified()
+            || self.network.bindable6_on(ip, by, now)
+            || self.binds_any(options, true)
+            || self.network.anycast6(IpAddr::V6(ip), now);
+        if here { Ok(by) } else { Err(Errno::EINVAL) }
+    }
+    /// The check `ip_route_output_key_hash_rcu` makes of the source `ip`
+    /// that a send names, of none too: a group and the limited broadcast
+    /// address are `EINVAL`, and one the namespace does not have is
+    /// `ENETUNREACH`, unless the socket is transparent.
+    fn named_source(&self, ip: Ipv4Addr, options: &Options) -> Result<(), Errno> {
+        if ip.is_unspecified() {
+            return Ok(());
+        }
+        if ip.is_multicast() || ip.is_broadcast() {
+            return Err(Errno::EINVAL);
+        }
+        if options.transparent || self.network.addresses_at(self.now()).is_local4(ip) {
+            return Ok(());
+        }
+        Err(ENETUNREACH)
+    }
     /// Binds a port if the socket has none ([`Self::autobind`]).
     fn take_port(&self) -> Result<(), Errno> {
         let options = *self.options();
@@ -6522,16 +6606,26 @@ impl InetSocket {
     /// leaves from: this socket's port, on the address it is bound to, or
     /// else, bound to none or to one it sends from the route's source
     /// instead of, `IP_MULTICAST_IF`'s to an IPv4 group, or the route's
-    /// source address, looked up at `scope` (`flowi4_scope`).
+    /// source address, looked up at `scope` (`flowi4_scope`). What an
+    /// `IP_PKTINFO` `named` goes before all that, and one that names no
+    /// source is as of a socket bound to none.
     fn datagram_source(
         &self,
         s: &mut State,
         (to, oif, scope): (SocketAddr, u32, u8),
         options: &Options,
+        named: Option<IpAddr>,
     ) -> Result<SocketAddr, Errno> {
         let bound = self.autobind(s, options)?;
+        let none = match named {
+            Some(ip) if !ip.is_unspecified() => {
+                return Ok(SocketAddr::new(ip, bound.port()));
+            }
+            Some(_) => true,
+            None => bound.ip().is_unspecified() || s.device_source,
+        };
         let group = matches!(to.ip(), IpAddr::V4(ip) if ip.is_multicast());
-        let ip = if bound.ip().is_unspecified() || s.device_source {
+        let ip = if none {
             let address = options.multicast4.1;
             if group && !address.is_unspecified() {
                 IpAddr::V4(address)
@@ -6857,9 +6951,49 @@ impl InetSocket {
         // `udpv6_sendmsg` hands a datagram to an IPv4 address to
         // `udp_sendmsg` after IPV6_V6ONLY's check; that checks its length,
         // then looks its route up from the bound source.
+        // Then sendmsg's control messages, by the destination's family
+        // (`udp_sendmsg`, `udpv6_sendmsg`).
+        let control = DatagramControl::read(
+            raw_control,
+            plain_to.is_ipv4(),
+            self.family == Family::V6,
+            (options.timestamps.numbered(), may_mark),
+        )?;
+        // The device answers to it may come in on: the socket's own.
+        let device = options.device;
+        // The source and device its `IP_PKTINFO` names, in place of the
+        // socket's: nothing leaves through a device there is not.
+        // One that waited was checked as its first part came.
+        let pushes = matches!(step, Step::Push(..));
+        let mut named = None;
+        if let Some((device, ip)) = control.source4 {
+            if bytes.len() > 65_535 {
+                return Err(EMSGSIZE);
+            }
+            if !pushes {
+                self.routed(plain_to, self.named_source(ip, &options))?;
+            }
+            if device != 0 {
+                if !self.network.has_device(device) {
+                    return Err(ENODEV);
+                }
+                options.device = device.cast_unsigned();
+            }
+            named = Some(IpAddr::V4(ip));
+        }
+        // Each `IPV6_PKTINFO` in turn: `::` leaves the source, and no device
+        // the device, that there is.
+        let mut by = 0;
+        for &(device, ip) in &control.sources6 {
+            by = self.named_source6(ip, device, (to, by, pushes), &options)?;
+            if !ip.is_unspecified() {
+                named = Some(IpAddr::V6(ip));
+            }
+        }
         if plain_to.is_ipv4()
             && !options.v6_only
             && bytes.len() <= 65_535
+            && named.is_none()
             && let Some(bound) = s.bound
         {
             // One sent as connected from an address that was never here goes
@@ -6873,14 +7007,6 @@ impl InetSocket {
             };
             self.checked_source(bound, routed, &options)?;
         }
-        // Then sendmsg's control messages, by the destination's family
-        // (`udp_sendmsg`, `udpv6_sendmsg`).
-        let control = DatagramControl::read(
-            raw_control,
-            plain_to.is_ipv4(),
-            self.family == Family::V6,
-            (options.timestamps.numbered(), may_mark),
-        )?;
         // The size of its segments: a corked one's first send's, else
         // `UDP_SEGMENT`'s control message's, else the socket's. A datagram
         // that has one goes in a packet as long as any may be
@@ -6903,8 +7029,13 @@ impl InetSocket {
         // Out through the scope ID's device, of an address that needs one,
         // else the socket's, the sticky `IPV6_PKTINFO`'s, or the one for a
         // group or another address (`udpv6_sendmsg`).
-        let mut source = s.source();
+        let mut source = match named {
+            Some(ip) => Some(ip).filter(|ip| !ip.is_unspecified()),
+            None => s.source(),
+        };
+        let bound = source;
         let oif = match (to, plain_to.ip()) {
+            _ if by != 0 => by,
             (SocketAddr::V6(v6), _) if v6.scope_id() != 0 && needs_scope_id(*v6.ip()) => {
                 v6.scope_id()
             }
@@ -6918,13 +7049,13 @@ impl InetSocket {
         };
         let through = (oif, options.device != 0);
         let mut flow = Flow {
-            src: s.source(),
+            src: bound,
             oif,
             proto: FLOW_UDP,
             sport,
             dport: plain_to.port(),
             own_port: sport,
-            bound: options.device,
+            bound: device,
             port: None,
             packet: false,
             socket_hash: s.txhash,
@@ -6936,7 +7067,10 @@ impl InetSocket {
         // or keeps the one it looks up (`ip6_sk_dst_lookup_flow`): but one to
         // a group, where the socket has no device of its own.
         let own = options.device != 0 || options.pktinfo_device != 0;
-        let keeps = connected && plain_to.is_ipv6() && (own || !plain_to.ip().is_multicast());
+        let keeps = connected
+            && control.sources6.is_empty()
+            && plain_to.is_ipv6()
+            && (own || !plain_to.ip().is_multicast());
         let now = self.now();
         let kept = s
             .kept6
@@ -6972,7 +7106,13 @@ impl InetSocket {
             if self.family == Family::V6 && options.v6_only && !v6 {
                 return Err(ENETUNREACH);
             }
-            if self.leaves_from_elsewhere(&s, index) {
+            let absent = match named {
+                // One that waited goes by the route that its first part found.
+                Some(_) if matches!(step, Step::Push(..)) => None,
+                Some(_) => bound,
+                None => s.taken_absent(),
+            };
+            if index != crate::netdev::LOOPBACK_INDEX && self.elsewhere(absent) {
                 return Err(ENETUNREACH);
             }
             // `udp_sendmsg`'s first check, then the route's source, then
@@ -6983,7 +7123,7 @@ impl InetSocket {
                 return Err(EMSGSIZE);
             }
             let scope = options.route_scope(dont_route);
-            let from = self.datagram_source(&mut s, (plain_to, oif, scope), &options)?;
+            let from = self.datagram_source(&mut s, (plain_to, oif, scope), &options, named)?;
             if v6 && from.ip().is_unspecified() {
                 return Err(EADDRNOTAVAIL);
             }
@@ -7036,7 +7176,15 @@ impl InetSocket {
             // A broadcast one, or one to a group, reaches each socket that
             // takes it, here and across the pair, before `sendto` returns,
             // as both copies go through the backlog of the sending CPU.
-            if cast != Cast::Unicast {
+            //
+            // So does one that goes out through a device to another's
+            // broadcast address, which the neighbour table knows as one
+            // (`arp_constructor`), but for its own copy.
+            let past = oif != 0
+                && cast == Cast::Unicast
+                && !on_lo
+                && matches!(plain_to.ip(), IpAddr::V4(ip) if self.network.subnet_broadcast4(ip, self.now()));
+            if cast != Cast::Unicast || past {
                 let now = self.now();
                 drop(s);
                 let group = cast == Cast::Multicast;
@@ -7073,6 +7221,7 @@ impl InetSocket {
                         (loops && scope != 0, scope > 1 && (hops != 0 || !own))
                     }
                     IpAddr::V4(_) if on_lo => (true, false),
+                    IpAddr::V4(_) if past => (false, true),
                     IpAddr::V4(_) => (loops, !group || hops != 0),
                 };
                 let from = SocketAddr::new(plain(from.ip()), from.port());
@@ -7136,6 +7285,7 @@ impl InetSocket {
             // own, as no route leaves from it (`__ip_dev_find`).
             if on_lo {
                 drop(s);
+                sent.local = true;
                 let now = self.now();
                 self.network.output(plain_to.ip(), now);
                 self.network
@@ -7203,7 +7353,7 @@ impl InetSocket {
                 return Err(EMSGSIZE);
             }
             let scope = options.route_scope(dont_route);
-            let from = self.datagram_source(&mut s, (plain_to, oif, scope), &options)?;
+            let from = self.datagram_source(&mut s, (plain_to, oif, scope), &options, named)?;
             if from.ip().is_unspecified() {
                 return Err(EADDRNOTAVAIL);
             }
@@ -7262,7 +7412,7 @@ impl InetSocket {
             }
             sendable(&mut s)?;
             let scope = options.route_scope(dont_route);
-            let from = self.datagram_source(&mut s, (dest, oif, scope), &options)?;
+            let from = self.datagram_source(&mut s, (dest, oif, scope), &options, named)?;
             buffer.get_or_insert_with(|| InBuffer(Arc::clone(&self.signals)));
             let hold = copied(dest.is_ipv6(), mtu, segment)?;
             fits(dest.is_ipv6(), mtu)?;
@@ -7374,6 +7524,11 @@ impl InetSocket {
             // From an address that is not here, its answer goes elsewhere,
             // once its segments are checked as any datagram's.
             let v6 = plain(to.ip()).is_ipv6();
+            // `__mkroute_output`, as no route off the guest's networks is
+            // through `lo`.
+            if bound.is_some_and(|ip| named.is_some() && ip.is_ipv4() && ip.is_loopback()) {
+                return Err(Errno::EINVAL);
+            }
             if !corks && self.bound_elsewhere(&s) {
                 segments(segment, bytes.len(), v6, arrival::LO_MTU)?;
                 return Ok(bytes.len());
@@ -7525,7 +7680,8 @@ impl InetSocket {
         drop(s);
         let answering = match (plain(from.ip()), sent.to.ip()) {
             (IpAddr::V4(source), IpAddr::V4(to)) if options.pktinfo || options.receive_pktinfo => {
-                Some(self.network.answering(source, to, self.now()))
+                let came = (iif, sent.local);
+                Some(self.network.answering(source, to, came, self.now()))
             }
             _ => None,
         };
@@ -12958,7 +13114,7 @@ struct Marks {
 /// numbers its stamps (`numbered`). The
 /// other types Linux knows are checked as Linux checks their lengths and do
 /// nothing more here, and one it knows not is `EINVAL`.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct DatagramControl {
     ttl: Option<u8>,
     tos: Option<u8>,
@@ -12977,6 +13133,13 @@ struct DatagramControl {
     segment: Option<u16>,
     /// `IPV6_DONTFRAG`, in place of the socket's.
     dont_fragment: Option<bool>,
+    /// The device (0 for none) and the source that `IP_PKTINFO`, or an IPv6
+    /// socket's `IPV6_PKTINFO` to an IPv4 address, names: in place of the
+    /// address the socket is bound to, where it is 0.0.0.0 too.
+    source4: Option<(i32, Ipv4Addr)>,
+    /// Those of each `IPV6_PKTINFO` to an IPv6 address, which are looked at
+    /// one by one (`ip6_datagram_send_ctl`).
+    sources6: Vec<(i32, Ipv6Addr)>,
 }
 impl DatagramControl {
     /// The control buffer `control` of a datagram to an IPv4 address (`v4`)
@@ -13055,12 +13218,21 @@ impl DatagramControl {
                 continue;
             }
             if v4 {
+                // `IP_PKTINFO`'s device is kept from a message before it
+                // where it gives none (`ip_cmsg_send`).
+                let before = read.source4.map_or(0, |(device, _)| device);
+                let word = |i: usize| [data[i], data[i + 1], data[i + 2], data[i + 3]];
+                let device = |i: usize| match i32::from_le_bytes(word(i)) {
+                    0 => before,
+                    device => device,
+                };
                 // An IPv6 socket's `IPV6_PKTINFO` names an IPv4-mapped
-                // source, which is not taken here.
+                // source.
                 if v6_socket && level == 41 && kind == 50 {
                     if size < len(20) || data[..12] != [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] {
                         return Err(Errno::EINVAL);
                     }
+                    read.source4 = Some((device(16), Ipv4Addr::from(word(12))));
                     continue;
                 }
                 if level != 0 {
@@ -13090,7 +13262,8 @@ impl DatagramControl {
                     // `IP_PKTINFO`, an `in_pktinfo`; `IP_RETOPTS`, options;
                     // `IP_PROTOCOL`, 1 to 255.
                     8 if size != len(12) => return Err(Errno::EINVAL),
-                    8 | 7 => {}
+                    8 => read.source4 = Some((device(0), Ipv4Addr::from(word(4)))),
+                    7 => {}
                     52 if !int(data)
                         .filter(|_| size == len(4))
                         .is_some_and(|p| (1..=255).contains(&p)) =>
@@ -13124,14 +13297,23 @@ impl DatagramControl {
                 // `IPV6_PKTINFO` (and RFC 2292's), an `in6_pktinfo`;
                 // `IPV6_FLOWINFO`, at least its 4 bytes; the extension
                 // headers, at least theirs; `IPV6_DONTFRAG`, 0 or 1.
-                50 | 2 if size < len(20) => return Err(Errno::EINVAL),
+                50 | 2 => {
+                    let (Some(ip), Some(device)) = (
+                        data.first_chunk::<16>(),
+                        data.get(16..).and_then(<[u8]>::first_chunk),
+                    ) else {
+                        return Err(Errno::EINVAL);
+                    };
+                    let source = (i32::from_le_bytes(*device), Ipv6Addr::from(*ip));
+                    read.sources6.push(source);
+                }
                 11 if size < len(4) => return Err(Errno::EINVAL),
                 54 | 3 | 4 | 59 | 55 | 57 | 5 if size < len(2) => return Err(Errno::EINVAL),
                 62 => match int(data).filter(|_| size == len(4)) {
                     Some(value @ (0 | 1)) => read.dont_fragment = Some(value == 1),
                     _ => return Err(Errno::EINVAL),
                 },
-                50 | 2 | 11 | 54 | 3 | 4 | 59 | 55 | 57 | 5 => {}
+                11 | 54 | 3 | 4 | 59 | 55 | 57 | 5 => {}
                 _ => return Err(Errno::EINVAL),
             }
         }

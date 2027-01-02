@@ -1148,6 +1148,40 @@ fn a_clone_takes_an_fs_base_below_the_end_of_user_space() {
     assert_eq!(thread.cpu.fs_base, 0x7fff_ffff_efff);
 }
 
+/// The base of a `clone` is looked at as `copy_thread` does: after the limit
+/// on tasks and the new namespaces, whose errors come first, and before the
+/// task has an ID. Its stack is where the caller says, whatever is there.
+#[test]
+fn a_clone_looks_at_its_fs_base_after_its_limits_and_namespaces() {
+    const SETTLS: u64 = 0x80000;
+    const THREAD: u64 = 0x50f00;
+    const NEWIPC: u64 = 0x800_0000;
+    const SYSVSEM: u64 = 0x40000;
+    for kind in [THREAD, 17] {
+        let mut f = fixture();
+        let clone = |f: &mut Fixture, flags: u64, stack: u64| {
+            f.ret(56, &[kind | flags, stack, 0, 0, u64::MAX]) as i64
+        };
+        for base in [0, SETTLS] {
+            let got = clone(&mut f, NEWIPC | SYSVSEM | base, 0);
+            assert_eq!(got, -22, "{kind:#x} {base:#x}");
+        }
+        for stack in [1 << 47, 1 << 63, 0xffff_8000_0000_0000, u64::MAX] {
+            assert_eq!(clone(&mut f, SETTLS, stack), -1, "{kind:#x} {stack:#x}");
+            assert!(clone(&mut f, 0, stack) > 0, "{kind:#x} {stack:#x}");
+            let (_kernel, thread) = f.kernel.take_child().unwrap();
+            assert_eq!(thread.cpu.gpr[reg::RSP], stack);
+        }
+        // RLIMIT_NPROC, for a user without capabilities.
+        f.mem.write(GuestAddr(DATA), &[0; 16]).unwrap();
+        assert_eq!(f.ret(160, &[6, DATA]), 0);
+        assert_eq!(f.ret(117, &[5, 5, 5]), 0);
+        for base in [0, SETTLS] {
+            assert_eq!(clone(&mut f, base, 0), -11, "{kind:#x} {base:#x}");
+        }
+    }
+}
+
 #[test]
 fn process_setup_syscalls() {
     let mut f = fixture();

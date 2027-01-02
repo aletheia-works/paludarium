@@ -513,7 +513,6 @@ fn a_walk_from_a_covered_directory_is_allowed_by_the_modes_below() {
                 (fd, "sub/name".into()),
                 // And past a link of `/proc` to it.
                 (CWD, "/proc/self/cwd/sub/name".into()),
-                (CWD, "/proc/self/cwd/sub/../sub/name".into()),
                 (CWD, format!("/proc/self/fd/{fd}/sub/name")),
             ] {
                 let what = format!("bind {bind}, {closed} closed, {path} from {dir}");
@@ -521,6 +520,14 @@ fn a_walk_from_a_covered_directory_is_allowed_by_the_modes_below() {
                 assert_eq!(opened_size(&mut e, dir, &path), expected, "{what}");
                 let name = e.put(0, &path);
                 assert_eq!(e.call(269, [dir, name, 4, 0, 0]), allowed, "{what}");
+            }
+            // `..` back to the directory comes to the cover: one of the two is closed.
+            for path in ["sub/../sub/name", "/proc/self/cwd/sub/../sub/name"] {
+                assert_eq!(
+                    size(&mut e, CWD, path),
+                    -13,
+                    "bind {bind}, {closed} closed, {path}"
+                );
             }
             for dir in [CWD, fd] {
                 let what = format!("bind {bind}, {closed} closed, from {dir}");
@@ -688,6 +695,48 @@ fn a_restricted_walk_from_a_covered_directory_is_in_it() {
                     e.m.read_u64(GuestAddr(OUT + 48)).unwrap() as i64
                 });
                 assert_eq!(got, expected, "bind {bind}, {path} from {dir}");
+
+/// A name below a cover is on the mount below it, also where both show the same
+/// directory and so the same files: `statx` gives the mount's ID, by the working
+/// directory, by its descriptor and past a link of `/proc`.
+#[test]
+fn a_name_below_a_cover_is_on_the_mount_below() {
+    fn on_mount(e: &mut Env, dir: u64, path: &str) -> u64 {
+        let path = e.put(0, path);
+        // AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW, STATX_MNT_ID.
+        assert_eq!(e.call(332, [dir, path, 0x1100, 0x1000, OUT]), 0);
+        e.m.read_u64(GuestAddr(OUT + 144)).unwrap()
+    }
+    for at in ["/tmp/t", "/dev/t"] {
+        let mut e = Env::new();
+        let dir = format!("{at}/dir");
+        for path in [at, &dir, &format!("{dir}/sub")] {
+            assert_eq!(on(&mut e, 83, path), 0);
+        }
+        make(&mut e, &format!("{dir}/name"), "name");
+        assert_eq!(on(&mut e, 80, &dir), 0);
+        let fd = open(&mut e, CWD, ".", DIRECTORY) as u64;
+        let below = on_mount(&mut e, CWD, &dir);
+        mount(&mut e, &dir, &dir);
+        let cover = on_mount(&mut e, CWD, &dir);
+        assert_ne!(below, cover, "{at}");
+        for (path, expected) in [
+            ("", below),
+            (".", below),
+            ("sub", below),
+            ("name", below),
+            ("..", below),
+            ("sub/..", cover),
+            ("sub/../name", cover),
+            ("../dir/name", cover),
+        ] {
+            let by_link = format!("/proc/self/fd/{fd}/{path}");
+            for (dir, path) in [(CWD, path), (fd, path), (CWD, &by_link)] {
+                assert_eq!(
+                    on_mount(&mut e, dir, path),
+                    expected,
+                    "{at}: {path} from {dir}"
+                );
             }
         }
     }
@@ -717,5 +766,29 @@ fn an_absolute_link_leaves_a_walk_that_knows_no_root() {
         let at = e.put(0, path);
         let got = e.call(437, [CWD, at, OUT, 24, 0]).min(0);
         assert_eq!(got, expected, "{path} {resolve}");
+
+/// A mount in the directory from before is covered with it: names are looked up
+/// in it from its own descriptor and from it as the working directory, though
+/// nothing is mounted at its path on the cover.
+#[test]
+fn a_mount_in_a_covered_directory_is_covered_with_it() {
+    for bind in [false, true] {
+        let (mut e, dir) = uncovered();
+        mount(&mut e, "", "/tmp/t/dir/sub");
+        make(&mut e, "/tmp/t/dir/sub/inside", "in");
+        let inner = open(&mut e, CWD, "/tmp/t/dir/sub", DIRECTORY) as u64;
+        let from = if bind { "/tmp/t/other" } else { "" };
+        mount(&mut e, from, "/tmp/t/dir");
+        assert_eq!(size(&mut e, dir, "sub/inside"), 2, "{bind}");
+        assert_eq!(size(&mut e, inner, "inside"), 2, "{bind}");
+        assert_eq!(opened_size(&mut e, inner, "inside"), 2, "{bind}");
+        assert_eq!(size(&mut e, inner, "name"), ENOENT, "{bind}");
+        let empty = e.put(0, "");
+        assert_eq!(e.call(81, [inner, 0, 0, 0, 0]), 0);
+        assert_eq!(size(&mut e, CWD, "inside"), 2, "{bind}");
+        assert_eq!(size(&mut e, CWD, "../sub/inside"), ENOENT, "{bind}");
+        assert_eq!(e.call(262, [CWD, empty, OUT, 0x1000, 0]), 0);
+        make(&mut e, "made", "here");
+        assert_eq!(size(&mut e, dir, "sub/made"), 4, "{bind}");
     }
 }

@@ -328,12 +328,19 @@ pub(crate) enum Through {
     /// The one at the place a descriptor was opened through, looked at only
     /// when it is asked for.
     Place(Vec<u8>),
+    /// The one a descriptor keeps, asked itself when it is asked for,
+    /// wherever it is by now, and the place the descriptor shows its file
+    /// at.
+    Kept {
+        pin: Arc<paludarium_vfs::MountPin>,
+        place: Vec<u8>,
+    },
 }
 impl Through {
     /// The file's place there.
     pub(crate) fn into_place(self) -> Vec<u8> {
         match self {
-            Self::Mount { place, .. } | Self::Place(place) => place,
+            Self::Mount { place, .. } | Self::Place(place) | Self::Kept { place, .. } => place,
         }
     }
 }

@@ -72,7 +72,7 @@
 use crate::events::{IN, ReadinessHub};
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::{FileHandle, FileStat};
-use paludarium_mmu::{MemoryView, UserfaultReason};
+use paludarium_mmu::{AddressSpace, MemoryView, UserfaultReason};
 use paludarium_types::{Errno, GuestAddr, USER_ADDRESS_LIMIT};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -512,16 +512,49 @@ pub(crate) struct Access {
     pub(crate) address: u64,
     pub(crate) write: bool,
     pub(crate) fetch: bool,
+    /// Whether it is a fetch that may not run the page, and so waits for it
+    /// as a read does, and is refused once the page is there.
+    pub(crate) refused: bool,
     /// Why it waits.
     pub(crate) reason: UserfaultReason,
 }
 
 impl Access {
+    /// Which `userfaultfd` the access of an instruction to `address` waits
+    /// for, with its number, if any. A page that is `present` and may not be
+    /// run refuses a fetch at once.
+    pub(crate) fn of(
+        mem: &AddressSpace,
+        address: GuestAddr,
+        write: bool,
+        fetch: bool,
+        present: bool,
+    ) -> Option<(u64, Self)> {
+        let (refused, (id, reason)) = match mem.userfault_for(address, write, fetch) {
+            Some(found) => (false, found),
+            None if fetch && !present => (true, mem.userfault_for(address, false, false)?),
+            None => return None,
+        };
+        let access = Access {
+            address: address.0,
+            write,
+            fetch,
+            refused,
+            reason,
+        };
+        Some((id, access))
+    }
+
+    /// Whether it waits as a fetch.
+    pub(crate) fn runs(&self) -> bool {
+        self.fetch && !self.refused
+    }
+
     /// Whether the access still faults to the context numbered `id` as it
     /// did.
     fn faults(&self, c: &Context<'_>, id: u64) -> bool {
         c.mem
-            .userfault_for(GuestAddr(self.address), self.write, self.fetch)
+            .userfault_for(GuestAddr(self.address), self.write, self.runs())
             == Some((id, self.reason))
     }
 }
@@ -695,6 +728,7 @@ impl paludarium_mmu::faults::Resolver for KernelCopies {
                 address: addr,
                 write,
                 fetch: false,
+                refused: false,
                 reason,
             },
         )
@@ -707,6 +741,7 @@ impl paludarium_mmu::faults::Resolver for KernelCopies {
             address: addr,
             write,
             fetch: false,
+            refused: false,
             reason,
         };
         find(id).is_some_and(|context| rwp_async(&context, space, &access))

@@ -1958,6 +1958,37 @@ fn signal_nested_altstack_frames_do_not_overlap() {
     f.call(nr::RT_SIGRETURN, &[]);
     assert_eq!(f.thread.cpu.gpr[reg::RSP], DATA + 8192);
 }
+/// `SA_RESETHAND` makes the action the default as its handler starts, with
+/// the flags and the mask it had (`get_signal`; `undone-action.c`).
+#[test]
+fn an_undone_action_keeps_its_flags_and_mask() {
+    let mut f = signal_fixture();
+    let action = f.thread.state.signal_actions.get_mut(&10).unwrap();
+    action.flags = signals::SA_RESETHAND | signals::SA_NODEFER;
+    action.mask = 1 << 11;
+    let was = *action;
+    f.kernel.queue_signal(&mut f.thread, 10).unwrap();
+    f.kernel.checkpoint(&mut f.thread, &f.mem);
+    assert_eq!(f.thread.cpu.rip.0, was.handler);
+    let left = SignalAction { handler: 0, ..was };
+    assert_eq!(f.thread.state.signal_actions[&10], left);
+    f.kernel.checkpoint(&mut f.thread, &f.mem);
+    assert_eq!(f.thread.state.signal_actions[&10], left);
+}
+/// `rt_sigtimedwait` and a signalfd take what a fault raises first, then the
+/// lowest number, as `next_signal` does (`wait-faults-first.c`).
+#[test]
+fn a_wait_takes_the_signals_of_faults_first() {
+    let mut f = fixture();
+    f.thread.state.signal_mask = !0;
+    for number in [1, 15, 8, 31, 11, 10, 7] {
+        f.kernel.queue_signal(&mut f.thread, number).unwrap();
+    }
+    f.mem.write_u64(GuestAddr(DATA), !0).unwrap();
+    f.mem.write(GuestAddr(DATA + 16), &[0; 16]).unwrap();
+    let took = [(); 7].map(|()| f.ret(nr::RT_SIGTIMEDWAIT, &[DATA, 0, DATA + 16, 8]));
+    assert_eq!(took, [7, 8, 11, 31, 1, 10, 15]);
+}
 /// The rows of the guest `last-fault`: a handler's frame says of exceptions
 /// what the last one of the thread's own code was, whatever its signal is of.
 #[test]

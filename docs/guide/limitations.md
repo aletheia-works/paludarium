@@ -61,9 +61,13 @@ still follow 7.0 and are moving to master
   sees only those made through the mount it left. A `..` in the target of
   a symbolic link that a call follows as its last name goes up, where
   Linux refuses it.
-- **The link of a removed working directory**: a `/proc/<pid>/cwd` link of a
-  working directory that was removed leads to what has its name by now,
-  where on Linux it leads to the removed directory itself.
+- **A removed working directory itself**: from a working directory that was
+  removed, `.` and an empty path with `AT_EMPTY_PATH` are `ENOENT`, where
+  Linux still has the directory, with no name in it. A path that begins with
+  `..` and the `/proc/<pid>/cwd` link go by the path it had: to what has that
+  path by now, or to `ENOENT`, where Linux's `..` goes up from it and its link
+  leads to the removed directory itself. Only a removal by a process of the
+  emulator is seen, not one by another program of the host.
 - **A file opened from a working directory out of its mount's root**: a
   file opened by a walk from a working directory that a rename moved out of
   the root of the mount it was entered through is named `/`, as on Linux,
@@ -157,6 +161,9 @@ still follow 7.0 and are moving to master
   zero page (`Rss` 0), named `/dev/zero`. The differential tests compare
   only what both have, that it can never become writable; unit tests cover
   the rest.
+- **A private mapping of `/dev/zero` in an `mremap` of several mappings**: it
+  moves with the others, where Linux refuses it (`EFAULT`), as it does any
+  mapping whose file places its own (`vma_multi_allowed`).
 - **A private mapping of `/dev/zero` whose file is closed**: the mapping
   does not keep the file, so the credentials that opened it, and their
   keyrings in `/proc/keys`, go at the close, as in Linux 7.4. Linux 7.0, on
@@ -3178,10 +3185,6 @@ still follow 7.0 and are moving to master
   segment the guest read came. On a Linux host and in WebAssembly, this is
   being implemented too; macOS and Windows hosts have an entry of their
   own below.
-- **`POLLRDNORM` and `POLLWRNORM` of pipes and sockets**: `poll` and
-  epoll give `POLLIN` and `POLLOUT` alone for a pipe, an `AF_UNIX`, a
-  TCP or a UDP socket, where Linux sets `POLLRDNORM` and `POLLWRNORM` beside
-  them, so a wait for one of those alone is not told.
 - **The place of a host connection's bytes on an epoll's ready list**: bytes
   are placed at the time they came, as on Linux, but the emulator can take
   them in later, as when the socket's buffer was full. If the guest shut the
@@ -3233,9 +3236,7 @@ still follow 7.0 and are moving to master
   `IN_ACCESS` for the access time alone).
 - **`sendfile`, `splice` and `mmap` of the kernel's own files, in part**: being
   implemented. From `/proc/<pid>/stat`, `comm` and the files of
-  `/proc/<pid>/net` they move bytes, where Linux gives `EINVAL`; `sendfile`
-  from `/dev/zero` or `/dev/full` is `EINVAL`, where Linux sends zeros; and
-  a `splice` from `/dev/null` gives 0, where Linux gives `EINVAL`. An `mmap` of
+  `/proc/<pid>/net` they move bytes, where Linux gives `EINVAL`. An `mmap` of
   `/proc/loadavg` or `/proc/<pid>/net/dev` is `ENODEV`, where Linux gives `EIO`.
 - **`sendfile` from the end of a file that grows while the call waits for a
   pipe**: a `sendfile` that starts at or past the end of its file and waits for

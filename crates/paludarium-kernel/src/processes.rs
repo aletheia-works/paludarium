@@ -8103,17 +8103,20 @@ impl HeldFile {
     }
 }
 /// `mnt_may_suid` of the mount the file at `path` is on: one that is
-/// `nosuid`, or whose superblock is of a user namespace the caller is not
-/// in, gives no set-ID bits and no file capabilities.
+/// `nosuid`, that is in no mount namespace (taken off, or an `open_tree`'s), or
+/// whose superblock is of a user namespace the caller is not in, gives no set-ID
+/// bits and no file capabilities.
 pub(crate) fn may_suid(
     files: &crate::files::Files,
     creds: &crate::credentials::Credentials,
     path: &Route,
 ) -> bool {
     !crate::files::mount_says(files, path, crate::files::ST_NOSUID)
-        && crate::files::resolved(files, path)
-            .and_then(|at| files.namespaced().target_of(files.fs().mount_id(&at)))
-            .is_none_or(|on| owner_holds(creds, &on))
+        && crate::files::resolved(files, path).is_none_or(|at| {
+            let on = files.namespaced().target_of(files.fs().mount_id(&at));
+            // A tree apart from the namespace's own is at a name of its own.
+            !at.shown().starts_with(b"/\0") && on.is_none_or(|on| owner_holds(creds, &on))
+        })
 }
 /// Whether the caller is in the user namespace that owns the superblock of
 /// the mount `on` (`current_in_userns`).

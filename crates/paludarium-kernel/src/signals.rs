@@ -970,9 +970,11 @@ pub(crate) fn install(
     {
         process.alt_stack = AltStack::default();
     }
-    // A handler starts with the x87 and SSE state as after a reset.
+    // A handler starts with the x87 and SSE state, the XMM registers among
+    // it, as after a reset (`fpu__clear_user_states`).
     cpu.x87 = X87::default();
     cpu.mxcsr = INITIAL_MXCSR;
+    cpu.xmm = [0; 16];
     cpu.rip = GuestAddr(action.handler);
     cpu.gpr[reg::RSP] = base;
     cpu.gpr[reg::RDI] = signal.number as u64;
@@ -1104,6 +1106,8 @@ fn restore_read(
     // FS/GS bases are thread state, not members of Linux sigcontext.
     restored.fs_base = cpu.fs_base;
     restored.gs_base = cpu.gs_base;
+    // So is whether the time stamp counter may be read (`TIF_NOTSC`).
+    restored.tsc_faults = cpu.tsc_faults;
     let fp = get(b, SC + 184);
     if fp != 0 {
         let mut f = [0u8; 512];

@@ -771,6 +771,37 @@ fn a_handler_starts_with_0_in_rax_and_its_frame_keeps_the_old_one() {
     let first = saved(second, 15);
     assert_eq!((saved(first, 13), saved(first, 16)), (7, 0x400000));
 }
+/// A handler starts with the floating-point state of a new program, and its
+/// frame keeps the one it interrupted, which the return restores
+/// (`fpu__clear_user_states`, as the guest `handler-registers` finds).
+#[test]
+fn a_handler_starts_with_no_floating_point_state_of_what_it_interrupts() {
+    let mut f = signal_fixture();
+    let new = f.thread.cpu.clone();
+    f.thread.cpu.xmm = std::array::from_fn(|i| 0x11 << i);
+    f.thread.cpu.mxcsr = 0x5f80;
+    let was = f.thread.cpu.clone();
+    f.kernel.queue_signal(&mut f.thread, 10).unwrap();
+    assert_eq!(f.kernel.checkpoint(&mut f.thread, &f.mem), Next::Resume);
+    let cpu = &f.thread.cpu;
+    assert_eq!(cpu.rip, GuestAddr(0x400100));
+    assert_eq!((cpu.xmm, cpu.mxcsr), (new.xmm, new.mxcsr));
+    assert_eq!(cpu.x87, new.x87);
+    let frame = cpu.gpr[reg::RSP];
+    let state = f.mem.read_u64(GuestAddr(frame + 48 + 23 * 8)).unwrap();
+    for (i, xmm) in was.xmm.iter().enumerate() {
+        let kept = f.mem.read_u64(GuestAddr(state + 160 + 16 * i as u64));
+        assert_eq!(kept, Ok(*xmm as u64), "xmm{i}");
+    }
+    // What the handler sets of the time stamp counter is the thread's.
+    f.thread.cpu.tsc_faults = true;
+    f.thread.cpu.gpr[reg::RSP] += 8;
+    assert_eq!(f.call(nr::RT_SIGRETURN, &[]), Next::Resume);
+    let cpu = &f.thread.cpu;
+    assert_eq!((cpu.xmm, cpu.mxcsr), (was.xmm, was.mxcsr));
+    assert_eq!(cpu.x87, was.x87);
+    assert!(cpu.tsc_faults);
+}
 
 fn signal_fixture() -> Fixture {
     let mut f = fixture();
@@ -1051,8 +1082,14 @@ fn bad_return_of(
             let r12 = f.mem.read_u64(GuestAddr(base + 48 + 32)).unwrap();
             let rax = f.mem.read_u64(GuestAddr(base + 48 + 104)).unwrap();
             match how {
-                // The floating-point state is the one the thread had.
-                Spoilt::State => assert_eq!((r12, rax, f.thread.cpu.xmm[0]), (0x1234, 0, 0xb)),
+                // The frame's floating-point state is the one the thread had,
+                // and the handler has none of it.
+                Spoilt::State => {
+                    let state = f.mem.read_u64(GuestAddr(base + 48 + 184)).unwrap();
+                    let kept = f.mem.read_u64(GuestAddr(state + 160)).unwrap();
+                    assert_eq!((r12, rax, kept), (0x1234, 0, 0xb));
+                    assert_eq!(f.thread.cpu.xmm[0], 0);
+                }
                 // Nor is any register of a frame whose address is refused.
                 Spoilt::Address | Spoilt::Both(_) | Spoilt::StateAt(_) | Spoilt::CodeAt(_) => {
                     assert_eq!((r12 == 0x1234, rax), (false, 0))

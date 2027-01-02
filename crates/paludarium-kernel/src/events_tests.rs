@@ -3478,6 +3478,10 @@ fn veth_fixture() -> Fixture {
 fn a_turn_of_a_device_s_ipv6_tells_of_its_groups() {
     let mut f = veth_fixture();
     let hears = f.ret(41, [16, 0x803, 0, 0, 0, 0]);
+    // A socket hears the kernel once it has a port.
+    f.mem.write(GuestAddr(DATA), &[0; 12]).unwrap();
+    f.mem.write(GuestAddr(DATA), &16u16.to_le_bytes()).unwrap();
+    assert_eq!(f.ret(49, [hears, DATA, 12, 0, 0, 0]), 0);
     // `RTNLGRP_IPV6_MCADDR`.
     f.mem.write(GuestAddr(DATA), &38u32.to_le_bytes()).unwrap();
     assert_eq!(f.ret(54, [hears, 270, 1, DATA, 4, 0]), 0);

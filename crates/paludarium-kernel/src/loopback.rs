@@ -693,13 +693,14 @@ impl Link {
     ) {
         self.with_flows(|flows, now| flows.remember(side, Arc::clone(metrics), addresses, now));
     }
-    /// Ends the handshake, with the server's filter its listener's: whether
-    /// the connection is open at once. Else it is a request, and `opens`
-    /// tells when it has opened, in the place `room` took in the
-    /// listener's queue.
-    pub(crate) fn handshake(&self, opens: Notify, room: Room) -> bool {
+    /// Ends the handshake, with the server's filter its listener's, which
+    /// defers it for `defer` timeouts: whether the connection is open at
+    /// once. Else it is a request, and `opens` tells when it has opened, in
+    /// the place `room` took in the listener's queue.
+    pub(crate) fn handshake(&self, opens: Notify, room: Room, defer: Arc<AtomicU8>) -> bool {
         let _ = self.opens.set(opens);
         let mut flows = self.flows();
+        flows.set_defer(defer);
         flows.handshake(self.micros(), room);
         let waits = flows.request() != Request::Never;
         if waits {
@@ -717,7 +718,7 @@ impl Link {
     /// clock, and how often it has.
     pub(crate) fn waits(&self) -> Option<(u64, u32)> {
         match self.flows().request() {
-            Request::Waits { at, tries } => Some((at.saturating_mul(1000), tries)),
+            Request::Waits { at, tries, .. } => Some((at.saturating_mul(1000), tries)),
             _ => None,
         }
     }

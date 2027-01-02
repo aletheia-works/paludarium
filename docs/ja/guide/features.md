@@ -9010,8 +9010,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     `MSG_DONTROUTE` を付けた送信も同じです。設定するたびに、接続が持つ経路を手放します。
     IPv6 は値を保持するだけです）、`SO_BROADCAST`、`SO_OOBINLINE`、`TCP_NODELAY`（ホストにも伝えます）、
     `TCP_CORK`（ホストには伝えません）、`TCP_KEEPIDLE`、`TCP_KEEPINTVL`、
-    `TCP_KEEPCNT`、`TCP_QUICKACK`、`TCP_USER_TIMEOUT`、`TCP_NOTSENT_LOWAT`、`TCP_INFO`（読み出しのみ）、
-    `UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO`、`IP_TOS`、`IP_TTL`、`IP_MINTTL`、`IP_RECVTTL`、
+    `TCP_KEEPCNT`、`TCP_QUICKACK`、`TCP_USER_TIMEOUT`、`TCP_NOTSENT_LOWAT`、`TCP_DEFER_ACCEPT`、
+    `TCP_INFO`（読み出しのみ）、`UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO`、`IP_TOS`、`IP_TTL`、`IP_MINTTL`、`IP_RECVTTL`、
     `IP_RECVTOS`、`IP_PKTINFO`、
     `IP_RECVORIGDSTADDR`、`IP_RECVOPTS`（ここのパケットはオプションを持たないので、
     メッセージを加えません。`IP_RETOPTS` と `IP_CHECKSUM` も同じです）、`IP_RECVERR`、
@@ -9360,6 +9360,14 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   待っている接続と相手のアドレスを返します。待ち受けているソケットがノンブロッキング
   でなければ、`SO_RCVTIMEO` まで待ちます（`EAGAIN`）。受け付けたソケットは、待ち
   受けているソケットのオプションを引き継ぎます。
+- **`TCP_DEFER_ACCEPT`**：`connect` はすぐに戻りますが、待ち受けているソケットが
+  接続を受け取るのは、接続がデータか終わりを送ってからです。秒数は、それだけかかる
+  SYN-ACK のタイムアウトの回数として保ち、その回数の長さとして読めます。1 から 7 回なら
+  1、3、7、15、31、63、127 秒で、7 回より多ければ 1 回ごとに 120 秒長く、多くて 255 回です。
+  それが過ぎると SYN-ACK をもう一度送り、クライアントの返事で接続を受け付けられるように
+  なります。データを待つ接続が `backlog` より多くなると、次の接続には、Linux が既定の
+  `tcp_syncookies` でするのと同じくクッキーで答え、何も待ちません。受け付けたソケットでは
+  0 と読めます。
 - **`SO_REUSEPORT`**：これでポートを共有する、同じファミリーで同じアドレスの待ち受けは、
   Linux の `reuseport_select_sock` と同じく接続を分け合います。両端のアドレスとポートの
   ハッシュで、各接続が届く待ち受けを選びます。ただしハッシュは Linux のもの（その秘密の

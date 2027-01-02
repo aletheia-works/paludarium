@@ -27,7 +27,9 @@ use paludarium_host::{FileHandle, FileStat, wake_key};
 use paludarium_types::{Errno, GuestAddr};
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak};
 
 mod arrival;
@@ -3584,6 +3586,9 @@ struct Room {
     backlog: AtomicUsize,
     /// The handshakes a full queue dropped (`tcp_listendrop`).
     drops: AtomicU32,
+    /// The timeouts of its SYN-ACK a request waits for data, 0 for none
+    /// ([`Options::defer_accept`]).
+    defer: Arc<AtomicU8>,
 }
 impl Room {
     fn backlog(&self) -> usize {
@@ -3954,6 +3959,23 @@ impl Listen {
     fn has_room(&self) -> bool {
         self.waiting() <= self.room.backlog()
     }
+    /// What of its `defer` a new connection goes by: nothing once more
+    /// requests wait than its backlog, as it then answers with a cookie
+    /// and keeps none (`inet_csk_reqsk_queue_is_full`, `tcp_syncookies`).
+    fn defers(&self, defer: u8, mib: &crate::snmp::Mib) -> u8 {
+        let waiting = |child: &&Arc<InetSocket>| child.requested().0;
+        if defer == 0 || self.requests.iter().filter(waiting).count() <= self.room.backlog() {
+            return defer;
+        }
+        for item in [
+            TcpExt::ReqQFullDoCookies,
+            TcpExt::SyncookiesSent,
+            TcpExt::SyncookiesRecv,
+        ] {
+            mib.tcp_ext(item, 1);
+        }
+        0
+    }
     /// A connection open at once joins the queue.
     fn push(&mut self, child: Arc<InetSocket>) {
         self.room.waiting.fetch_add(1, Ordering::SeqCst);
@@ -4058,6 +4080,28 @@ impl State {
     }
 }
 
+/// How long each timeout of a SYN-ACK is, in seconds: twice the one before,
+/// from `TCP_TIMEOUT_INIT` to at most `TCP_RTO_MAX`.
+fn synack_timeouts() -> impl Iterator<Item = i32> {
+    (0..u8::MAX).map(|tries| (1 << tries.min(7)).min(120))
+}
+/// The timeouts of a SYN-ACK that `seconds` take, at most 255
+/// (`secs_to_retrans`).
+fn timeouts_of(seconds: i32) -> u8 {
+    let mut left = seconds;
+    synack_timeouts()
+        .take_while(|timeout| {
+            let more = left > 0;
+            left = left.saturating_sub(*timeout);
+            more
+        })
+        .count() as u8
+}
+/// The seconds `timeouts` of a SYN-ACK take (`retrans_to_secs`).
+fn seconds_of(timeouts: u8) -> i32 {
+    synack_timeouts().take(timeouts.into()).sum()
+}
+
 /// The `int` options a TCP or UDP socket keeps, with Linux's defaults.
 #[derive(Clone, Copy)]
 struct Options {
@@ -4101,6 +4145,10 @@ struct Options {
     user_timeout: i32,
     /// `TCP_SYNCNT` ([`SynTries`]), 0 for the namespace's default.
     syn_count: u8,
+    /// `TCP_DEFER_ACCEPT`, as timeouts of the SYN-ACK
+    /// (`rskq_defer_accept`): a listener's, which no connection takes from
+    /// it.
+    defer_accept: u8,
     /// `IP_BIND_ADDRESS_NO_PORT`: a `bind` to port 0 takes no port, which
     /// the connect or send that needs one does.
     port_later: bool,
@@ -4313,6 +4361,7 @@ impl Default for Options {
             quick_ack: true,
             user_timeout: 0,
             syn_count: 0,
+            defer_accept: 0,
             port_later: false,
             port_range: (0, 0),
             type_of_service: 0,
@@ -8667,7 +8716,12 @@ impl InetSocket {
             }
             ports.listen(&self.this, options.reuse_address, options.reuse_port)?;
         }
-        s.listen = Some(Listen::new(backlog));
+        let listen = Listen::new(backlog);
+        listen
+            .room
+            .defer
+            .store(options.defer_accept, Ordering::SeqCst);
+        s.listen = Some(listen);
         s.role = Role::Listener;
         Ok(0)
     }
@@ -8995,7 +9049,7 @@ impl InetSocket {
         // The SYN sent again is the client's, with a new flow hash, as
         // `tcp_write_timeout` takes one for each retransmission
         // (`sk_rethink_txhash`).
-        let theirs = *listener.options();
+        let mut theirs = *listener.options();
         let ttls = client.map(|client| {
             let options = *client.options();
             (
@@ -9037,6 +9091,9 @@ impl InetSocket {
             return Knock::Refused;
         };
         let taken = kept && listen.has_room();
+        if taken {
+            theirs.defer_accept = listen.defers(theirs.defer_accept, &there.mib);
+        }
         there.mib.shakes(&self.network.mib, taken);
         if kept && !taken {
             there.mib.listen_overflow();
@@ -9145,6 +9202,7 @@ impl InetSocket {
             }
         }
         let child = InetSocket::new(self.family, false, &self.network, &self.host, &self.hub, 0);
+        let deferred = std::mem::take(&mut options.defer_accept) != 0;
         *child.options() = options;
         // `sk_clone_lock` copies the listener's `sk_uid` and mark.
         child.signals.own_lowat.store(
@@ -9235,15 +9293,16 @@ impl InetSocket {
             filter: filtering.filter.map(|f| child.own_filter(f)),
             locked: filtering.locked,
         };
-        // The listener's filter sees the handshake's last acknowledgement.
+        // The listener's filter sees the handshake's last acknowledgement,
+        // which a listener that waits for data drops.
         let filtered = s.filtering.filter.is_some();
         if filtered {
             child.tapped(&options, &s, Some(self));
         }
         drop(s);
-        let open = !filtered || {
-            let room = Arc::clone(room);
-            joined.handshake(self.request_notify(), Arc::new(move || room.take()))
+        let open = !filtered && !deferred || {
+            let (room, defer) = (Arc::clone(room), Arc::clone(&room.defer));
+            joined.handshake(self.request_notify(), Arc::new(move || room.take()), defer)
         };
         if open {
             self.network.mib.tcp(Tcp::PassiveOpens, 1);
@@ -10037,7 +10096,7 @@ impl InetSocket {
         s.names = None;
         let filtered = s.filtering.filter.is_some();
         let names = self.names(s, &listener, filtered);
-        let theirs = *listener.options();
+        let mut theirs = *listener.options();
         // Each side drops what comes with less TTL than it takes, before its
         // filter looks ([`Self::knock`]).
         let (ttl, answer_ttl, least) =
@@ -10078,6 +10137,9 @@ impl InetSocket {
         // SYN it drops is tried again as one a full queue dropped; so is one
         // whose answer the client's filter drops.
         let taken = kept && listen.has_room();
+        if taken {
+            theirs.defer_accept = listen.defers(theirs.defer_accept, &there.mib);
+        }
         if kept && !taken {
             there.mib.listen_overflow();
         }
@@ -13986,7 +14048,7 @@ fn set_multicast4(
 /// `setsockopt` of an inet socket: the `SOL_SOCKET` options a client sets,
 /// `IPPROTO_TCP`'s `TCP_NODELAY`, keepalive timing (1 to 32767 seconds, at
 /// most 127 probes), `TCP_CORK`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT` and
-/// `TCP_NOTSENT_LOWAT` ([`InetSocket::lowat_takes`]),
+/// `TCP_NOTSENT_LOWAT` ([`InetSocket::lowat_takes`]), `TCP_DEFER_ACCEPT`,
 /// `IP_TOS` and `IPV6_V6ONLY`, and the filter options (`SO_ATTACH_FILTER`,
 /// `SO_DETACH_FILTER`, `SO_LOCK_FILTER` and `SO_ATTACH_BPF`, as
 /// [`crate::sockets::set_filter`] takes them), and the device the socket
@@ -14538,7 +14600,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
         // `SO_RCVLOWAT` is of a connection of the loopback alone.
         (1, 18) if socket.marked().is_none() => return Err(ENOPROTOOPT),
         (1, 2 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 15 | 18 | 32 | 33 | 36 | 42 | 62 | 75 | 82)
-        | (6, 1 | 3 | 4 | 5 | 6 | 7 | 12 | 18 | 25)
+        | (6, 1 | 3 | 4 | 5 | 6 | 7 | 9 | 12 | 18 | 25)
         | (17, 1 | 103 | 104)
         | (0, 1 | 5 | 24 | 51)
         | (41, 26) => {
@@ -14671,6 +14733,15 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 }
                 (6, 7) if !(1..=127).contains(&value) => return Err(Errno::EINVAL),
                 (6, 7) => options.syn_count = value as u8,
+                // A listener's requests go by it at once, those that wait
+                // too.
+                (6, 9) => {
+                    options.defer_accept = timeouts_of(value);
+                    if let Some(listen) = &socket.lock().listen {
+                        let defer = &listen.room.defer;
+                        defer.store(options.defer_accept, Ordering::SeqCst);
+                    }
+                }
                 (6, 18) if value < 0 => return Err(Errno::EINVAL),
                 (6, 18) => {
                     options.user_timeout = value;
@@ -14949,6 +15020,7 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (6, 12) => i32::from(options.quick_ack),
                 (6, 18) => options.user_timeout,
                 (6, 7) => options.syn_tries().0.into(),
+                (6, 9) => seconds_of(options.defer_accept),
                 (6, 25) => socket
                     .signals
                     .own_lowat

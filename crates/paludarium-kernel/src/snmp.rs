@@ -481,6 +481,8 @@ pub(crate) fn snmp6(mib: &Mib) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), expect(dead_code, reason = "counted as the events are"))]
 pub(crate) enum TcpExt {
+    SyncookiesSent = 0,
+    SyncookiesRecv = 1,
     BeyondWindow = 15,
     ListenOverflows = 22,
     ListenDrops = 23,
@@ -488,6 +490,8 @@ pub(crate) enum TcpExt {
     RetransFail = 80,
     ChallengeAck = 85,
     SynChallenge = 86,
+    DeferAcceptDrop = 75,
+    ReqQFullDoCookies = 78,
     SynRetrans = 100,
     AckSkippedSeq = 108,
     AckSkippedChallenge = 111,
@@ -782,12 +786,16 @@ mod tests {
     #[test]
     fn tcp_ext_items_are_at_their_names() {
         for (item, name) in [
+            (TcpExt::SyncookiesSent, "SyncookiesSent"),
+            (TcpExt::SyncookiesRecv, "SyncookiesRecv"),
             (TcpExt::ListenOverflows, "ListenOverflows"),
             (TcpExt::ListenDrops, "ListenDrops"),
             (TcpExt::Timeouts, "TCPTimeouts"),
             (TcpExt::RetransFail, "TCPRetransFail"),
             (TcpExt::ChallengeAck, "TCPChallengeACK"),
             (TcpExt::SynChallenge, "TCPSYNChallenge"),
+            (TcpExt::DeferAcceptDrop, "TCPDeferAcceptDrop"),
+            (TcpExt::ReqQFullDoCookies, "TCPReqQFullDoCookies"),
             (TcpExt::SynRetrans, "TCPSynRetrans"),
             (TcpExt::AckSkippedSeq, "TCPACKSkippedSeq"),
             (TcpExt::AckSkippedChallenge, "TCPACKSkippedChallenge"),

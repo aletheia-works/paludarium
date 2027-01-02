@@ -3776,6 +3776,86 @@ fn a_request_opens_only_with_room_in_its_listener_s_queue() {
     assert!((opened as i64) >= 0, "{opened:#x}");
     assert_eq!(f.ret(45, [opened, DATA + 0x2000, 16, 0x40, 0, 0]), 5);
 }
+/// `TCP_DEFER_ACCEPT`: a connection waits for data, its end or the time to
+/// pass before its listener has it, unless more wait already than the
+/// backlog, when it is answered with a cookie and waits for nothing.
+#[test]
+fn a_deferred_connection_is_accepted_once_it_has_data() {
+    let mut f = network_fixture(&[]);
+    let at = |f: &mut Fixture, millis: u64| {
+        let now = 10 * SECOND + millis * (SECOND / 1000);
+        f.host.now.store(now, Ordering::SeqCst);
+        let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+        deadlines.run(|| Some(now));
+    };
+    let defer = |f: &mut Fixture, fd: u64, seconds: i32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x280), &seconds.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [fd, 6, 9, DATA + 0x280, 4, 0]), 0);
+    };
+    let accept = |f: &mut Fixture, fd: u64| f.ret(288, [fd, 0, 0, 0x800, 0, 0]);
+    let none = Errno::EAGAIN.to_syscall_return();
+    at(&mut f, 0);
+    let (listener, port) = loopback_listener(&mut f, 1);
+    let flags = f.ret(72, [listener, 3, 0, 0, 0, 0]);
+    assert_eq!(f.ret(72, [listener, 4, flags | 0x800, 0, 0, 0]), 0);
+    for (seconds, given) in [
+        (-1, 0),
+        (1, 1),
+        (4, 7),
+        (128, 247),
+        (i32::MAX, 29887),
+        (2, 3),
+    ] {
+        defer(&mut f, listener, seconds);
+        assert_eq!(int_option(&mut f, listener, 6, 9), (0, given));
+    }
+    let ends = |f: &mut Fixture, client: u64, how: usize| match how {
+        0 => assert_eq!(f.ret(1, [client, DATA + 0x1000, 5, 0, 0, 0]), 5),
+        1 => assert_eq!(f.ret(48, [client, 1, 0, 0, 0, 0]), 0),
+        _ => {}
+    };
+    for how in 0..2 {
+        let client = loopback_client(&mut f, port);
+        assert_eq!(accept(&mut f, listener), none);
+        assert_eq!(readable(&mut f, listener) & 1, 0);
+        ends(&mut f, client, how);
+        assert_eq!(readable(&mut f, listener) & 1, 1);
+        let child = accept(&mut f, listener);
+        assert!((child as i64) >= 0, "{child:#x}");
+        assert_eq!(int_option(&mut f, child, 6, 9), (0, 0));
+        assert_eq!(
+            f.ret(45, [child, DATA + 0x2000, 16, 0x40, 0, 0]),
+            if how == 0 { 5 } else { 0 }
+        );
+    }
+    // Three seconds are two timeouts, the SYN-ACK going again at the last.
+    let before = ["TCPTimeouts", "TCPSynRetrans", "TCPDeferAcceptDrop"].map(|i| tcp_ext(&mut f, i));
+    let _client = loopback_client(&mut f, port);
+    at(&mut f, 2_900);
+    assert_eq!(accept(&mut f, listener), none);
+    at(&mut f, 3_100);
+    assert!((accept(&mut f, listener) as i64) >= 0);
+    let now = ["TCPTimeouts", "TCPSynRetrans", "TCPDeferAcceptDrop"].map(|i| tcp_ext(&mut f, i));
+    assert_eq!([0, 1, 2].map(|i| now[i] - before[i]), [2, 1, 1]);
+    // Two wait, one more than the backlog: the third waits for nothing.
+    for _ in 0..2 {
+        loopback_client(&mut f, port);
+        assert_eq!(accept(&mut f, listener), none);
+    }
+    assert_eq!(tcp_ext(&mut f, "SyncookiesSent"), 0);
+    loopback_client(&mut f, port);
+    assert!((accept(&mut f, listener) as i64) >= 0);
+    assert_eq!(tcp_ext(&mut f, "SyncookiesSent"), 1);
+    // No longer deferred, those that wait do until their timer runs.
+    defer(&mut f, listener, 0);
+    assert_eq!(accept(&mut f, listener), none);
+    at(&mut f, 4_200);
+    for _ in 0..2 {
+        assert!((accept(&mut f, listener) as i64) >= 0);
+    }
+}
 #[test]
 fn a_reset_for_a_client_that_is_gone_has_the_default_ttl() {
     for v6 in [false, true] {

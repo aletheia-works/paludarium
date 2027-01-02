@@ -3,6 +3,7 @@
 
 use super::{Counts, Flows, MS, Push, Request, Room, Segment, Tap, Verdict};
 use crate::snmp::Tcp;
+use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
 
 type Rule = fn(&Segment<'_>) -> Option<u32>;
@@ -594,6 +595,33 @@ fn a_request_waits_for_an_acknowledgement() {
     assert_eq!(r.sender()[10..12], [4, 3]);
     assert_eq!(r.receiver(), [0, 2, 0, 0, 0]);
     assert_eq!(r.counts(1).retransmitted, 2);
+}
+
+/// One that its listener defers outlasts `tcp_synack_retries`, its
+/// timeouts at most two minutes long, and its SYN-ACK goes again only at
+/// the last of them (`syn_ack_recalc`).
+#[test]
+fn a_deferred_request_waits_for_data_however_long() {
+    let mut r = Run::new();
+    r.flows.set_defer(Arc::new(AtomicU8::new(9)));
+    r.flows.handshake(r.now, room());
+    // 1, 2, 4, 8, 16, 32 and 64 seconds, and 120 twice.
+    for (until, ran) in [(126_900, 6), (127_100, 7), (246_900, 7), (247_100, 8)] {
+        r.until(until);
+        assert!(
+            matches!(
+                r.flows.request(),
+                Request::Waits { tries, sent: 0, acked: true, .. } if tries == ran
+            ),
+            "{until}: {:?}",
+            r.flows.request()
+        );
+    }
+    r.until(366_900);
+    assert!(matches!(r.flows.request(), Request::Waits { .. }));
+    r.until(367_100);
+    assert_eq!(r.flows.request(), Request::Opened);
+    assert_eq!(r.counts(1).retransmitted, 1);
 }
 
 /// Each run of a request's timer counts in `TCPTimeouts`, the one that

@@ -345,9 +345,7 @@ static int add_local_route(void) {
     return answer[4];
 }
 /* An address only a local route covers: who may bind it, and whether a
-   datagram from it comes. Whether a connection from it is answered is not
-   shown: Linux 7.4 answers it, and here it times out, as no route leads
-   back to such an address (docs/guide/limitations.md). */
+   datagram and a connection from it come and are answered, and one to it. */
 static void routed(void) {
     struct sockaddr_storage there;
     printf("routed: route %d\n", add_local_route());
@@ -367,8 +365,41 @@ static void routed(void) {
         printf(" send %ld", result(sendto(u, "r", 1, 0, (void *)&there, size)));
         struct pollfd q = {r, POLLIN, 0};
         printf(" comes %d\n", poll(&q, 1, 50));
-        while (recv(r, &there, 1, MSG_DONTWAIT) > 0) {}
+        size = sizeof there;
+        char byte = 0;
+        if (recvfrom(r, &byte, 1, MSG_DONTWAIT, (void *)&there, &size) == 1) {
+            printf("  back to a datagram's");
+            name("", &there);
+            printf(" %ld", result(sendto(r, "s", 1, 0, (void *)&there, size)));
+            q.fd = u;
+            printf(" comes %d\n", poll(&q, 1, 50));
+        }
+        size = sizeof there;
+        int a = accept(l, (void *)&there, &size);
+        printf("  a connection: %ld", a < 0 ? result(a) : 0);
+        if (a >= 0) name(" from", &there);
+        struct pollfd p = {c, POLLOUT, 0};
+        printf(" goes %d", poll(&p, 1, 50));
+        printf(" %x", p.revents & (POLLOUT | POLLERR | POLLHUP));
+        printf(" sends %ld", result(send(c, "t", 1, MSG_NOSIGNAL)));
+        q.fd = a;
+        printf(" comes %d\n", a < 0 ? -1 : poll(&q, 1, 50));
+        if (a >= 0) close(a);
         close(u), close(c);
+        /* One to such an address. */
+        int there_too = socket(AF_INET6, SOCK_STREAM, 0);
+        set(there_too, IPPROTO_IPV6, IPV6_FREEBIND, way);
+        printf("  a listener there: %ld", bind_to(there_too, "2001:db8:5::2", 0));
+        printf(" %ld", result(listen(there_too, 4)));
+        c = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        size = address(&there, "2001:db8:5::2", bound_port(there_too));
+        printf(" connects %ld", result(connect(c, (void *)&there, size)));
+        size = sizeof there;
+        getsockname(c, (void *)&there, &size);
+        name(" from", &there);
+        p.fd = there_too, p.events = POLLIN;
+        printf(" accepts %d\n", poll(&p, 1, 50));
+        close(c), close(there_too);
     }
     close(r), close(l);
 }

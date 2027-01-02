@@ -3189,10 +3189,6 @@ still follow 7.0 and are moving to master
   segment the guest read came. On a Linux host and in WebAssembly, this is
   being implemented too; macOS and Windows hosts have an entry of their
   own below.
-- **`POLLRDNORM` and `POLLWRNORM` of pipes and sockets**: `poll` and
-  epoll give `POLLIN` and `POLLOUT` alone for a pipe, an `AF_UNIX`, a
-  TCP or a UDP socket, where Linux sets `POLLRDNORM` and `POLLWRNORM` beside
-  them, so a wait for one of those alone is not told.
 - **The place of a host connection's bytes on an epoll's ready list**: bytes
   are placed at the time they came, as on Linux, but the emulator can take
   them in later, as when the socket's buffer was full. If the guest shut the

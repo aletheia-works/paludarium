@@ -2346,6 +2346,7 @@ fn write_stdio(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 
 const POLLIN: u16 = 0x1;
 const POLLOUT: u16 = 0x4;
+const POLLERR: u16 = 0x08;
 const POLLHUP: u16 = 0x10;
 const POLLNVAL: u16 = 0x20;
 const POLLPRI: u16 = 0x2;
@@ -3059,28 +3060,19 @@ fn select(
 /// Asking for POLLOUT of a full datagram socket notes it (`polled_full`).
 /// It polls the file ([`crate::events::poll_file`]).
 fn revents(c: &Context<'_>, fd: i32, events: u16) -> u16 {
+    const WRITES: u16 = crate::events::ROOM_BAND as u16;
     match fd {
         fd if fd < 0 => 0,
-        // The host's standard input is readable with bytes to read, and at
-        // its end readable and hung up, as a pipe or terminal whose other
-        // side is gone; where the host cannot tell, always readable. Its
-        // output streams always take a write.
-        0 if c.files.uses_original_stdio(0) => match c.host.stdin_state() {
-            Some(paludarium_host::StdinState::Waiting) => 0,
-            Some(paludarium_host::StdinState::Ended) => (events & POLLIN) | POLLHUP,
-            _ => events & POLLIN,
-        },
-        1 | 2 if c.files.uses_original_stdio(fd as u64) => events & POLLOUT,
         _ => match c.files.descriptor(fd as u64) {
             // `poll` and `select` take it as Linux's `fdget` does, which
             // refuses it, though `select` finds it open.
             Ok(d) if d.file.flags() & O_PATH != 0 => POLLNVAL,
             Ok(d) => match crate::events::poll_file(&*d.file) {
                 Ok((mask, _, _)) => {
-                    if events & POLLOUT != 0 && mask as u16 & POLLOUT == 0 {
+                    if events & WRITES != 0 && mask as u16 & POLLOUT == 0 {
                         crate::sockets::polled_full(&d.file);
                     }
-                    (mask as u16) & (events | 0x18)
+                    (mask as u16) & (events | POLLERR | POLLHUP)
                 }
                 // A file with no poll.
                 Err(_) => crate::events::DEFAULT_POLLMASK as u16 & events,

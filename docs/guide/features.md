@@ -929,21 +929,27 @@ kernel.
   passes (a negative one never does) or a signal arrives (`EINTR`, unless a
   descriptor is ready by then). It reads its array once, so what another
   thread writes there meanwhile changes nothing (`do_sys_poll`). The host's
-  standard input is readable only with bytes to read or once it has ended (a closed `Guest.stdin` in WebAssembly, the end of
-  the descriptor on a Unix host), as a Linux terminal or pipe is. At its end
-  it is also hung up (`POLLHUP`), and `read` returns 0. A `read` with
+  standard input, when it is a pipe, a socket or a terminal, is readable only with bytes to read or once it has ended (a closed `Guest.stdin` in WebAssembly, the end of
+  the descriptor on a Unix host). At its end it is hung up (`POLLHUP`), and
+  `read` returns 0. A `read` with
   nothing to read waits in the kernel, so a signal ends it with `EINTR`,
   or restarts it with `SA_RESTART`, as on Linux. `poll` and `ppoll` take as
   many descriptors as the soft `RLIMIT_NOFILE` (`EINVAL` past it). `poll`, `ppoll`,
   `select`, `pselect6` and `epoll`, which can watch it, all see it so. A
   host that cannot tell (Windows) keeps it always readable. The output
-  streams are always writable. A pipe's read end is readable only with unread data, and only hung up once
+  streams are writable unless the host's reader is behind. A standard stream
+  that is a regular file or `/dev/null` is polled as such a file. A pipe's read end is readable only with unread data, and only hung up once
   its writers are gone, as Linux's `pipe_poll` reports.
   A file without a poll of its own (a regular file, a directory, `/dev/null`,
   `/dev/zero`, `/dev/full` and `/dev/urandom`, a file of a process's `/proc`
   directory) gives `POLLIN`, `POLLOUT`, `POLLRDNORM` and `POLLWRNORM`
   (`DEFAULT_POLLMASK`) and `epoll_ctl` refuses it (`EPERM`); `/dev/random`
   gives `POLLIN` and `POLLRDNORM`.
+  A pipe, a socket, a POSIX message queue, an inotify instance, a fanotify
+  group and an epoll give `POLLRDNORM` beside `POLLIN` and `POLLWRNORM`
+  beside `POLLOUT`, and every socket but a TCP one `POLLWRBAND` too
+  (`pipe_poll`, `tcp_poll`, `unix_poll`, `datagram_poll`); a wait for one of
+  them alone ends with it.
 
 - `ppoll`, `select` and `pselect6` wait the same way. They write the time
   left back to their timeout (not a zero one), as Linux does, and `ppoll` and

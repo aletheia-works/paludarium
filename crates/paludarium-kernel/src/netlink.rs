@@ -42,7 +42,7 @@
 //! narrowed as they ask. A datagram to another socket's port or to a group
 //! reaches it, and the members of a group hear of the changes to the link, addresses
 //! and routes as Linux tells them.
-use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, ReadinessHub};
+use crate::events::{CLOEXEC, NONBLOCK, ReadinessHub};
 use crate::inet::Network;
 use crate::inet::Target as ReadTarget;
 use crate::interface::MctpRoute;
@@ -2166,8 +2166,9 @@ impl FileHandle for NetlinkSocket {
         expire(&self.network, self.clock());
         let s = self.lock();
         let error = u32::from(s.error.is_some()) * 8;
-        let ready = u32::from(!s.queue.is_empty()) * IN;
-        Ok((OUT | ready | error, s.arrivals, 0))
+        let ready = u32::from(!s.queue.is_empty()) * crate::events::INPUT;
+        let room = crate::events::ROOM_BAND;
+        Ok((room | ready | error, s.arrivals, 0))
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)

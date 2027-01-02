@@ -11,7 +11,7 @@
 //! the frame back in as 802.2's. Tags are kept as Linux keeps them: a
 //! tag a sender owns has a key for six seconds, or until the answer to it
 //! comes, and `SIOCMCTPALLOCTAG` keeps one until `SIOCMCTPDROPTAG`.
-use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, ReadinessHub};
+use crate::events::{CLOEXEC, NONBLOCK, ReadinessHub};
 use crate::inet::Network;
 use crate::inet::Target;
 use crate::net_core::File;
@@ -782,8 +782,8 @@ impl FileHandle for MctpSocket {
     /// waiting.
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
         let s = self.lock();
-        let ready = u32::from(!s.queue.is_empty()) * IN;
-        Ok((OUT | ready, s.arrivals, 0))
+        let ready = u32::from(!s.queue.is_empty()) * crate::events::INPUT;
+        Ok((crate::events::ROOM_BAND | ready, s.arrivals, 0))
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)

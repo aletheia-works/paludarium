@@ -15,7 +15,7 @@
 //! `FAN_OPEN_EXEC_PERM`) are asked of each group whose mark wants them, and
 //! the file operation waits for the answers. `FAN_PRE_ACCESS` is
 //! `EOPNOTSUPP`, as no file system here allows pre-content events.
-use crate::events::{IN, ReadinessHub};
+use crate::events::{INPUT, ReadinessHub};
 use crate::namespace_counts::{Counted, Item};
 use crate::namespaces::KeptPid;
 use crate::page_cache::Key;
@@ -2799,7 +2799,7 @@ pub(crate) fn ioctl(
 impl FileHandle for Group {
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
         let queue = self.queue();
-        Ok((u32::from(!queue.events.is_empty()) * IN, queue.epoch, 0))
+        Ok((u32::from(!queue.events.is_empty()) * INPUT, queue.epoch, 0))
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)

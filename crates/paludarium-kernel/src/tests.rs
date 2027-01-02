@@ -6865,10 +6865,10 @@ mod stdin_readiness {
         assert_eq!(poll(&mut f, 0), (0, 0, 0));
         assert_eq!(poll(&mut f, 50), (0, 0, 50));
         assert_eq!(select(&mut f), 0);
-        // Closed: readable and hung up, as a pipe whose writer is gone, and
-        // read gives its end.
+        // Closed: hung up, as a pipe whose writer is gone, and read gives its
+        // end.
         f.host.close_stdin();
-        assert_eq!(poll(&mut f, 50), (1, (POLLIN | 0x10) as u16, 0));
+        assert_eq!(poll(&mut f, 50), (1, 0x10, 0));
         assert_eq!(select(&mut f), 1);
         assert_eq!(f.ret(0, &[0, DATA + 256, 16]), 0);
     }
@@ -7107,12 +7107,91 @@ mod stdin_readiness {
         f.host.push_stdin(b"c");
         assert_eq!(epoll_wait(&mut f, edge), 1);
         assert_eq!(f.ret(0, &[0, DATA + 256, 16]), 1);
-        // At its end: EPOLLIN | EPOLLHUP.
+        // At its end: EPOLLHUP.
         f.host.close_stdin();
         assert_eq!(epoll_wait(&mut f, level), 1);
         let mut events = [0u8; 4];
         f.mem.read(GuestAddr(DATA + 512), &mut events).unwrap();
-        assert_eq!(u32::from_le_bytes(events), 1 | 0x10);
+        assert_eq!(u32::from_le_bytes(events), 0x10);
+    }
+    /// A regular file and `/dev/null` have no poll: they are ready for
+    /// reading and writing at once, and no epoll takes them. An output stream
+    /// has room unless its reader is behind (`poll-standard-streams.c`).
+    #[test]
+    fn a_poll_of_a_standard_stream_goes_by_the_file_behind_it() {
+        use paludarium_host::StreamId;
+        let mut f = fixture();
+        let polled = |f: &mut Fixture, fd: u64| {
+            f.mem.write_u64(GuestAddr(DATA), fd | 0xffff << 32).unwrap();
+            f.ret(7, &[DATA, 1, 0]);
+            f.mem.read_u64(GuestAddr(DATA)).unwrap() >> 48
+        };
+        f.host.open_stdin();
+        assert_eq!([0, 1, 2].map(|fd| polled(&mut f, fd)), [0, 0x104, 0x104]);
+        f.host.set_output_full(1, true);
+        assert_eq!([1, 2].map(|fd| polled(&mut f, fd)), [0, 0x104]);
+        let mut f = fixture();
+        f.host.make_null(StreamId::Stdin);
+        f.host.make_regular(StreamId::Stdout);
+        assert_eq!([0, 1].map(|fd| polled(&mut f, fd)), [0x145; 2]);
+        let epoll = f.ret(291, &[0]);
+        f.mem.write_u64(GuestAddr(DATA + 448), 1).unwrap();
+        for fd in [0, 1] {
+            let refused = f.ret(233, &[epoll, 1, fd, DATA + 448]);
+            assert_eq!(refused, Errno::EPERM.to_syscall_return(), "{fd}");
+        }
+    }
+    /// A pipe and a socket give `POLLRDNORM` with `POLLIN` and `POLLWRNORM`
+    /// with `POLLOUT`, and a Unix socket `POLLWRBAND` too, to a poll and to an
+    /// epoll that ask for it alone (`poll-normal-bits.c`).
+    #[test]
+    fn pipes_and_sockets_give_the_normal_bits_of_a_poll() {
+        let mut f = fixture();
+        let pair = |f: &mut Fixture| {
+            let both = f.mem.read_u64(GuestAddr(DATA + 72)).unwrap();
+            (both & 0xffff_ffff, both >> 32)
+        };
+        assert_eq!(f.ret(22, &[DATA + 72]), 0);
+        let (reader, writer) = pair(&mut f);
+        assert_eq!(f.ret(1, &[writer, DATA, 1]), 1);
+        let mut rows = vec![
+            ("a pipe's reader", reader, 0x41),
+            ("a pipe's writer", writer, 0x104),
+        ];
+        for (name, kind) in [("a stream", 1), ("a datagram socket", 2)] {
+            assert_eq!(f.ret(53, &[1, kind, 0, DATA + 72]), 0);
+            let (one, other) = pair(&mut f);
+            assert_eq!(f.ret(1, &[other, DATA, 1]), 1);
+            rows.push((name, one, 0x345));
+        }
+        // An epoll with an event, and a message queue with a message.
+        let epoll = f.ret(291, &[0]);
+        f.mem.write_u64(GuestAddr(DATA + 512), 1).unwrap();
+        assert_eq!(f.ret(233, &[epoll, 1, reader, DATA + 512]), 0);
+        rows.push(("an epoll", epoll, 0x41));
+        f.mem.write(GuestAddr(DATA + 80), b"queue\0").unwrap();
+        let queue = f.ret(240, &[DATA + 80, 0x42, 0o600, 0]);
+        assert_eq!(f.ret(242, &[queue, DATA, 1, 0, 0]), 0);
+        rows.push(("a message queue", queue, 0x145));
+        let at = DATA + 512;
+        for (name, fd, expected) in rows {
+            let asked = 0x1f_u64 | 0x3c0;
+            f.mem.write_u64(GuestAddr(at), fd | asked << 32).unwrap();
+            f.ret(7, &[at, 1, 0]);
+            let found = f.mem.read_u64(GuestAddr(at)).unwrap() >> 48;
+            assert_eq!(found, expected, "{name}: {found:#x}");
+            for bit in [0x40, 0x100, 0x200] {
+                let epoll = f.ret(291, &[0]);
+                f.mem.write_u64(GuestAddr(at), bit).unwrap();
+                assert_eq!(f.ret(233, &[epoll, 1, fd, at]), 0);
+                let found = expected & (bit | 0x18);
+                assert_eq!(f.ret(232, &[epoll, at, 1, 0]), u64::from(found != 0));
+                if found != 0 {
+                    let got = f.mem.read_u64(GuestAddr(at)).unwrap() & 0xffff_ffff;
+                    assert_eq!(got, found, "{name}, {bit:#x}");
+                }
+            }
+        }
     }
 }
 
